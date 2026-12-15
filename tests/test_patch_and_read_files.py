@@ -126,3 +126,27 @@ async def test_read_files_inlines_images_and_labels_multiple(ws):
     assert len(imgs) == 2
     assert any("[image: a.png]" in t for t in texts)
     assert any("[image: b.png]" in t for t in texts)
+
+
+def test_apply_patches_rolls_back_previous_files_on_write_error(tmp_path):
+    from gwb.files.patch import PatchHunk, apply_patches
+
+    f1 = tmp_path / "one.txt"
+    f2 = tmp_path / "two.txt"
+    f1.write_bytes(b"alpha\n")
+    f2.write_bytes(b"beta\n")
+
+    def boom(path: str) -> None:
+        if path == str(f2):
+            raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        apply_patches(
+            [
+                PatchHunk(path=str(f1), target="alpha", replacement="ALPHA"),
+                PatchHunk(path=str(f2), target="beta", replacement="BETA"),
+            ],
+            before_write=boom,
+        )
+    assert f1.read_bytes() == b"alpha\n"
+    assert f2.read_bytes() == b"beta\n"

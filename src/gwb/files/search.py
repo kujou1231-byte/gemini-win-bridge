@@ -16,6 +16,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import time
 
 from gwb.constants import (
     BINARY_SNIFF_BYTES,
@@ -24,6 +25,7 @@ from gwb.constants import (
     GREP_LINE_MAX_CHARS,
     GREP_MAX_HITS,
     LIST_DIR_MAX,
+    SEARCH_TIME_BUDGET_S,
     SKIP_DIRS,
 )
 from gwb.files.paths import PathError, long_path, resolve_real
@@ -79,9 +81,14 @@ def grep_search(
     rx = re.compile(query if is_regex else re.escape(query), flags)
     hits: list[str] = []
     truncated = False
+    deadline = time.monotonic() + SEARCH_TIME_BUDGET_S
+    timed_out = False
     for dirpath, dirnames, filenames in os.walk(
         long_path(real), followlinks=False
     ):
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
         dirnames[:] = _visible_dirs(guard, dirpath, dirnames)
         rel = _rel(dirpath, real)
         for name in filenames:
@@ -96,6 +103,8 @@ def grep_search(
     out = "\n".join(hits)
     if truncated:
         out += f"\n[truncated at {GREP_MAX_HITS} hits]"
+    elif timed_out:
+        out += _time_budget_note()
     return out
 
 
@@ -113,9 +122,14 @@ def find_by_name(guard, root: str, pattern: str) -> str:
     path_mode = "/" in pattern or "\\" in pattern or "**" in pattern
     found: list[str] = []
     truncated = False
+    deadline = time.monotonic() + SEARCH_TIME_BUDGET_S
+    timed_out = False
     for dirpath, dirnames, filenames in os.walk(
         long_path(real), followlinks=False
     ):
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
         dirnames[:] = _visible_dirs(guard, dirpath, dirnames)
         rel = _rel(dirpath, real)
         for name in dirnames + filenames:
@@ -134,7 +148,17 @@ def find_by_name(guard, root: str, pattern: str) -> str:
     out = "\n".join(found)
     if truncated:
         out += f"\n[truncated at {FIND_MAX_HITS} hits]"
+    elif timed_out:
+        out += _time_budget_note()
     return out
+
+
+def _time_budget_note() -> str:
+    # A drive-root walk took minutes and burned a whole web turn; partial results beat a stalled turn.
+    return (
+        f"\n[truncated: {SEARCH_TIME_BUDGET_S:g}s time budget reached; "
+        "results are partial, narrow Path to a project folder]"
+    )
 
 
 # --- shared traversal helpers ------------------------------------------------

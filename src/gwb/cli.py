@@ -570,13 +570,14 @@ async def _serve_async(args) -> int:
             owner_hash=owner_hash,
             csrf_secret=new_csrf_secret(),
             throttle=throttle,
+            auth_dir=config_dir(),
         )
         provider = None
         if issuer_url:
             provider = BridgeProvider(config_dir() / "clients.json")
             provider.set_issuer(issuer_url)
             routes = routes + oauth_routes(
-                provider, cfg, owner_hash=owner_hash, throttle=throttle
+                provider, cfg, owner_hash=owner_hash, throttle=throttle, auth_dir=config_dir()
             )
         app = build_http_app(
             ctx,

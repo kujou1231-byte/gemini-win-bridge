@@ -51,9 +51,9 @@ def test_constants_match_spec():
     assert C.AUDIT_OUT_CHARS == 1500
 
     # Code-mode
-    assert C.CODEMODE_MAX_CALLS == 64
+    assert C.CODEMODE_MAX_CALLS == 500
     assert C.CODEMODE_MAX_CONCURRENT == 6
-    assert C.CODEMODE_TIMEOUT_S == 120
+    assert C.CODEMODE_TIMEOUT_S == 300
     assert C.CODEMODE_KEEP == 32
     assert C.CODEMODE_LOG_MAX == 200
     assert C.CODEMODE_LOG_CHARS == 2000

@@ -128,11 +128,11 @@ async def test_channel_discipline():
 
 
 async def test_call_limit():
-    code = 'for i in range(65):\n    await tools.read_file({})\nreturn "ok"'
+    code = 'for i in range(505):\n    await tools.read_file({})\nreturn "ok"'
     last, stderr, lines = await run_worker(code)
     assert last["op"] == "error"
-    assert "tool call limit (64)" in last["text"]
-    assert len(lines) == 65
+    assert "tool call limit (500)" in last["text"]
+    assert len(lines) == 501
 
 
 async def test_second_validation_rejects():

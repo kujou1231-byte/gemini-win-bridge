@@ -103,8 +103,13 @@ def ensure_app_id() -> str:
 
 
 def _build_ps_toast(title: str, body: str, web_url: str, app_id: str) -> str:
-    xml = (
+    open_tag = (
         f'<toast activationType="protocol" launch="{escape(web_url)}">'
+        if web_url
+        else "<toast>"
+    )
+    xml = (
+        f"{open_tag}"
         '<visual><binding template="ToastGeneric">'
         f"<text>{escape(title)}</text>"
         f"<text>{escape(body)}</text>"
@@ -278,7 +283,9 @@ def notify_message(
     """Send a one-off informational Windows Toast (e.g. turbo fallback)."""
     if not force and (sys.platform != "win32" or os.environ.get("PYTEST_CURRENT_TEST")):
         return
-    script = _build_ps_toast(title, body, web_url, active_app_id())
+    clean_url = (web_url or "").strip()
+    launch_url = "" if clean_url.rstrip("/").endswith("/web") else clean_url
+    script = _build_ps_toast(title, body, launch_url, active_app_id())
     threading.Thread(
         target=_send_script,
         args=(script,),

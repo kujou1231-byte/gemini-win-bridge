@@ -147,7 +147,14 @@ def _check_turbo_expiry(ctx: AppContext, now: float | None = None) -> str:
     return "turbo"
 
 
-def _authorize(ctx: AppContext, command: str, confirm: bool, sid: str) -> str | None:
+def _authorize(
+    ctx: AppContext,
+    command: str,
+    confirm: bool,
+    sid: str,
+    *,
+    shell: str | None = None,
+) -> str | None:
     """The rejection text for *command*, or ``None`` when it may run.
 
     Permission modes:
@@ -159,7 +166,17 @@ def _authorize(ctx: AppContext, command: str, confirm: bool, sid: str) -> str | 
     mode = _check_turbo_expiry(ctx)
     if getattr(ctx.config, "emergency_readonly", False):
         return "Emergency read-only stop is active; all command executions are disabled."
-    verdict = check_command(command, ctx.config.shell)
+    verdict = check_command(command, shell or ctx.config.shell)
+    if getattr(ctx.config, "skip_command_approval", False) and ctx.dangerous_ok:
+        if not verdict.allowed:
+            ctx.audit.add(
+                sid,
+                "run_command_permanent_bypass",
+                {"command": command, "reason": verdict.reason},
+                True,
+                "permanent-bypass",
+            )
+        return None
     if mode == "turbo" and ctx.dangerous_ok:
         if not verdict.allowed:
             ctx.audit.add(
@@ -328,13 +345,19 @@ async def _run_command(ctx: AppContext, args: dict) -> list[dict]:
         raise ToolError(f"shell {shell} is not installed")
     wait_ms = max(WAIT_MS_MIN, min(WAIT_MS_MAX, wait_ms))
     cwd = _cwd(ctx)
-    task = await runner.start(
-        ctx.session().tasks, sid, command, shell, is_daemon, cwd, summary
-    )
     ws = ctx.guard.workspace_for(cwd)
+    ws_reg = ctx.sessions.tasks_for_workspace(ws) if ws is not None else None
+    task = await runner.start(
+        ctx.session().tasks,
+        sid,
+        command,
+        shell,
+        is_daemon,
+        cwd,
+        summary,
+        extra_registry=ws_reg,
+    )
     if ws is not None:
-        ws_reg = ctx.sessions.tasks_for_workspace(ws)
-        ws_reg._tasks[task.id] = task
         ctx.sessions.record_workspace_activity(ws)
     if is_daemon:
         # Daemons are never waited for; they outlive this call by design.

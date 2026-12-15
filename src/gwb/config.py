@@ -48,6 +48,9 @@ JSON_KEYS = frozenset(
         "logicalSession",
         "emergencyReadonly",
         "auditRetentionDays",
+        "unrestrictedPaths",
+        "autoContinueOnTurnLimit",
+        "skipCommandApproval",
     }
 )
 
@@ -103,6 +106,9 @@ class Config:
     logical_session: bool = True
     emergency_readonly: bool = False
     audit_retention_days: int = AUDIT_RETENTION_DAYS
+    unrestricted_paths: bool = False
+    auto_continue_on_turn_limit: bool = False
+    skip_command_approval: bool = False
 
     def bind_host(self) -> str:
         """Host the server should bind to.
@@ -136,6 +142,9 @@ class Config:
             "logicalSession": self.logical_session,
             "emergencyReadonly": self.emergency_readonly,
             "auditRetentionDays": self.audit_retention_days,
+            "unrestrictedPaths": self.unrestricted_paths,
+            "autoContinueOnTurnLimit": self.auto_continue_on_turn_limit,
+            "skipCommandApproval": self.skip_command_approval,
         }
 
 
@@ -268,6 +277,18 @@ def parse_config(data: dict) -> Config:
     ):
         raise ConfigError("auditRetentionDays must be a positive integer")
 
+    unrestricted_paths = data.get("unrestrictedPaths", False)
+    if not isinstance(unrestricted_paths, bool):
+        raise ConfigError("unrestrictedPaths must be a boolean")
+
+    auto_continue_on_turn_limit = data.get("autoContinueOnTurnLimit", False)
+    if not isinstance(auto_continue_on_turn_limit, bool):
+        raise ConfigError("autoContinueOnTurnLimit must be a boolean")
+
+    skip_command_approval = data.get("skipCommandApproval", False)
+    if not isinstance(skip_command_approval, bool):
+        raise ConfigError("skipCommandApproval must be a boolean")
+
     return Config(
         connect=connect,
         listen_port=listen_port,
@@ -283,6 +304,9 @@ def parse_config(data: dict) -> Config:
         logical_session=logical_session,
         emergency_readonly=emergency_readonly,
         audit_retention_days=audit_retention_days,
+        unrestricted_paths=unrestricted_paths,
+        auto_continue_on_turn_limit=auto_continue_on_turn_limit,
+        skip_command_approval=skip_command_approval,
     )
 
 
@@ -324,7 +348,7 @@ def set_config_value(key: str, value: str) -> Config:
             value = int(value)
         except (TypeError, ValueError) as exc:
             raise ConfigError(f"{key} must be an integer") from exc
-    elif key == "emergencyReadonly":
+    elif key in ("emergencyReadonly", "unrestrictedPaths", "autoContinueOnTurnLimit", "skipCommandApproval"):
         if isinstance(value, str):
             low = value.strip().lower()
             if low in ("true", "1", "yes", "on"):
@@ -332,7 +356,7 @@ def set_config_value(key: str, value: str) -> Config:
             elif low in ("false", "0", "no", "off"):
                 value = False
             else:
-                raise ConfigError("emergencyReadonly must be a boolean")
+                raise ConfigError(f"{key} must be a boolean")
     data[key] = value
     new_cfg = parse_config(data)
     save_config(new_cfg)

@@ -80,6 +80,7 @@ def oauth_routes(
     *,
     owner_hash: str | None,
     throttle: LoginThrottle | None = None,
+    auth_dir: object = None,
 ) -> list[Route]:
     """The ``/web/authorize`` consent routes for *provider*/*cfg*.
 
@@ -91,6 +92,25 @@ def oauth_routes(
     """
     throttle = throttle if throttle is not None else LoginThrottle()
     lang = cfg.language
+    _cached_hash = owner_hash
+    _cached_mtime: int | None = None
+
+    def _current_owner_hash() -> str | None:
+        nonlocal _cached_hash, _cached_mtime
+        if auth_dir is None:
+            return owner_hash
+        from pathlib import Path
+        from gwb.auth.owner import load_owner_hash
+
+        auth_file = Path(auth_dir) / "auth.json"
+        try:
+            mtime = auth_file.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        if mtime != _cached_mtime:
+            _cached_mtime = mtime
+            _cached_hash = load_owner_hash(Path(auth_dir))
+        return _cached_hash
 
     def _headers() -> dict[str, str]:
         return dict(SECURITY_HEADERS)
@@ -154,7 +174,8 @@ def oauth_routes(
                 status_code=303,
                 headers=_headers(),
             )
-        if owner_hash is None:
+        cur_hash = _current_owner_hash()
+        if cur_hash is None:
             return _text(t("web.no_password_yet", lang), 403)
         key = _client_key(request)
         remaining = throttle.is_locked(key)
@@ -164,7 +185,7 @@ def oauth_routes(
                 429,
             )
         password = form.get("password")
-        if not isinstance(password, str) or not verify_token(password, owner_hash):
+        if not isinstance(password, str) or not verify_token(password, cur_hash):
             throttle.record_failure(key, time.time())
             client = await provider.get_client(pending.client_id)
             if client is None:

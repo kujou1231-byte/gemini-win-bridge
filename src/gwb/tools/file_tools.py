@@ -110,6 +110,8 @@ def _authorize_file_write(
     sid: str,
 ) -> None:
     """Enforce ``review`` permissionMode approval for write_file / edit_file (B-05)."""
+    if getattr(ctx.config, "skip_command_approval", False) and ctx.dangerous_ok:
+        return
     if getattr(ctx.config, "permission_mode", "default") != "review":
         return
     if not ctx.dangerous_ok:
@@ -436,9 +438,123 @@ def _resolve_memory_workspace(ctx: AppContext, args: dict) -> tuple[str, str]:
     raise ToolError("No workspace roots configured")
 
 
+def _cross_project_search(query: str, scope: str, limit: int) -> dict:
+    q = query.lower()
+    cfg = config_dir()
+    hits: list[dict] = []
+
+    def _add(source: str, path: str, snippet: str) -> None:
+        if len(hits) < limit:
+            hits.append({"source": source, "path": path, "snippet": snippet[:300]})
+
+    if scope in ("all", "memory"):
+        mem_dir = cfg / "workspace-memory"
+        if mem_dir.is_dir():
+            for fp in sorted(mem_dir.rglob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True):
+                try:
+                    for ln, line in enumerate(fp.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                        if q in line.lower():
+                            _add("memory", str(fp), f"L{ln}: {line.strip()}")
+                            if len(hits) >= limit:
+                                break
+                except OSError:
+                    continue
+
+    if scope in ("all", "audit") and len(hits) < limit:
+        aud_dir = cfg / "audit"
+        if aud_dir.is_dir():
+            for fp in sorted(aud_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+                try:
+                    for line in reversed(fp.read_text(encoding="utf-8", errors="replace").splitlines()):
+                        if q in line.lower():
+                            _add("audit", str(fp), line.strip())
+                            if len(hits) >= limit:
+                                break
+                except OSError:
+                    continue
+
+    if scope in ("all", "sessions") and len(hits) < limit:
+        sp = cfg / "web_sessions.json"
+        if sp.is_file():
+            try:
+                rows = json.loads(sp.read_text(encoding="utf-8"))
+                if isinstance(rows, list):
+                    for r in reversed(rows):
+                        blob = json.dumps(r, ensure_ascii=False)
+                        if q in blob.lower():
+                            _add("web_session", str(sp), blob)
+                            if len(hits) >= limit:
+                                break
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    if scope in ("all", "swarms") and len(hits) < limit:
+        sw_dir = cfg / "swarms"
+        if sw_dir.is_dir():
+            for idx in sorted(sw_dir.glob("*.dir"), key=lambda p: p.stat().st_mtime, reverse=True):
+                try:
+                    bdir = os.path.join(idx.read_text(encoding="utf-8").strip(), "board.md")
+                    if os.path.isfile(bdir):
+                        with open(bdir, encoding="utf-8", errors="replace") as f:
+                            for ln, line in enumerate(f, 1):
+                                if q in line.lower():
+                                    _add("swarm_board", bdir, f"L{ln}: {line.strip()}")
+                                    if len(hits) >= limit:
+                                        break
+                except OSError:
+                    continue
+
+    return {"query": query, "scope": scope, "count": len(hits), "hits": hits}
+
+
 async def _memory_read(ctx: AppContext, args: dict) -> list[dict]:
+    query = args.get("Query") if "Query" in args else args.get("query")
+    raw_scope = args.get("SearchScope") if "SearchScope" in args else args.get("search_scope")
+    limit = opt_int(args, "Limit", 20) or 20
+    limit = max(1, min(100, limit))
+    if isinstance(query, str) and query.strip():
+        scope = str(raw_scope or "all").strip().lower()
+        if scope not in ("all", "memory", "audit", "sessions", "swarms"):
+            raise ToolError("SearchScope must be one of: all, memory, audit, sessions, swarms")
+        return [text(json.dumps(_cross_project_search(query.strip(), scope, limit), ensure_ascii=False, indent=2))]
+
+    explicit_ws = args.get("Workspace") if "Workspace" in args else args.get("workspace")
+    has_explicit_ws = isinstance(explicit_ws, str) and bool(explicit_ws.strip())
+    if not has_explicit_ws and isinstance(raw_scope, str) and raw_scope.strip():
+        scope = raw_scope.strip().lower()
+        if scope not in ("all", "memory", "audit", "sessions", "swarms"):
+            raise ToolError("SearchScope must be one of: all, memory, audit, sessions, swarms")
+        items = memory.list_all_memories(config_dir(), ctx.guard.roots, limit=limit)
+        if items:
+            combined = "\n\n---\n\n".join(it["content"].strip() for it in items)
+            return [
+                text(
+                    json.dumps(
+                        {
+                            "exists": True,
+                            "scope": scope,
+                            "count": len(items),
+                            "workspace": items[0]["workspace"],
+                            "last_updated": items[0]["last_updated"],
+                            "next_step": items[0]["next_step"],
+                            "memories": items,
+                            "content": combined,
+                            "resolved_by": "all_workspaces",
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            ]
+
     ws, source = _resolve_memory_workspace(ctx, args)
     info = memory.read_memory(config_dir(), ws)
+    if not info["exists"] and not has_explicit_ws and source == "default_first_workspace":
+        existing = memory.list_all_memories(config_dir(), ctx.guard.roots, limit=1)
+        if existing:
+            top = dict(existing[0])
+            top["resolved_by"] = "latest_existing_memory"
+            return [text(json.dumps(top, ensure_ascii=False, indent=2))]
     info["resolved_by"] = source
     return [text(json.dumps(info, ensure_ascii=False, indent=2))]
 

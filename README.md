@@ -3,22 +3,39 @@
 [English](README.md) | [中文](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CI](https://github.com/shiyuanzheng/gemini-win-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/shiyuanzheng/gemini-win-bridge/actions/workflows/ci.yml)
+[![CI](https://github.com/kujou1231-byte/gemini-win-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/kujou1231-byte/gemini-win-bridge/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](pyproject.toml)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)](pyproject.toml)
 
-A Windows-native MCP server that lets the web version of Gemini read and
-write local files and run commands inside your workspaces. Remote access
-works over three connection options (Tailscale, a Cloudflare quick tunnel,
-or your own public base URL), and every dangerous command must be approved
-by the owner before it runs.
+> **Upstream attribution:** Forked and extensively enhanced from [`shiyuanzheng/gemini-win-bridge`](https://github.com/shiyuanzheng/gemini-win-bridge) under the original [MIT License](LICENSE).
+
+A Windows-native MCP server that lets the web/desktop version of Gemini read and
+write local files, run commands, orchestrate multi-step workflows, and automate
+isolated browser/desktop tasks inside your workspaces. Remote access works over
+three connection options (Tailscale, a Cloudflare quick tunnel, or your own
+public base URL), and dangerous commands can be gated by owner approval.
 
 ## Features
 
-- **14 MCP tools** — `read_file`, `write_file`, `edit_file`, `list_dir`,
-  `read_files`, `project_summary`, `grep_search`, `find_by_name`,
-  `run_command`, `manage_task`, `execute`, `poll_execution`,
-  `cancel_execution`, `server_info`.
+- **Core file, search, command & Code Mode tools** — `read_file`, `write_file`,
+  `edit_file`, `patch_file`, `list_dir`, `read_files`, `project_summary`,
+  `grep_search`, `find_by_name`, `run_command`, `manage_task`, `execute`,
+  `poll_execution`, `cancel_execution`, `server_info`, plus persistent
+  workspace memory (`memory_read` / `memory_update`).
+- **Single-tab anti-CAPTCHA Gemini Web automation & auto-continue** — reuses a
+  single persistent Edge CDP worker tab with in-page SPA switching, lease-based
+  driver mutual exclusion, `google.com/sorry` cooldown circuit-breaker, and
+  lock-free retry backoff for explicit turn continuation.
+- **Autonomous orchestration** — `autopilot_run` (multi-step local pipelines),
+  `task_watcher` (zero-token background event/task callbacks), `goal_loop`
+  (condition-driven multi-round loops), `dual_pipeline` (worktree-isolated
+  plan/execute/review), and `swarm_board` (local shared-board multi-agent
+  collaboration).
+- **Developer & OS extensions** — `git_worktree`, `checkpoint`, `mcp_bridge`
+  (bridge other local stdio/HTTP MCP servers), `browser_inspect` /
+  `browser_act`, `desktop_inspect` / `desktop_act`, `web_fetch`, `notify_user`,
+  `rules_skills`, and `schedule_task` (Windows Task Scheduler + Gemini wake
+  jobs).
 - **Workspace whitelist plus sensitive-path blacklist** — file tools only
   touch paths inside the configured roots and never touch credential
   directories (`.ssh`, `.aws`, ...).
@@ -29,9 +46,7 @@ by the owner before it runs.
   approval; the owner approves it in the browser and the model retries with
   `Confirm=true`.
 - **Per-session write claims and an audit log** — two sessions never write
-  the same path, and the last 200 tool calls are recorded.
-- **Code Mode (`execute`)** — sandboxed Python snippets with tool callbacks
-  for batch, multi-file operations.
+  the same path, and tool calls are recorded to disk audit logs.
 - **OAuth 2.1 for remote connections** — dynamic client registration and a
   password-based consent page, no external identity provider needed.
 - **Interactive TUI wizard and a single-file exe** — one `gwb` command

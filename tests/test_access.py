@@ -232,3 +232,29 @@ def test_subst_drive_cannot_bypass(tmp_path):
             guard.resolve_read(drive + "\\outside.txt")
     finally:
         unmount_subst(drive)
+
+
+def test_unrestricted_allows_outside_relative_tilde_and_sensitive(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("out", encoding="utf-8")
+    secret = tmp_path / "cfg" / "secret.txt"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("sec", encoding="utf-8")
+    git_cfg = ws / ".git" / "config"
+    git_cfg.parent.mkdir(parents=True)
+    git_cfg.write_text("[core]\n", encoding="utf-8")
+
+    guard = PathGuard([str(ws)], [str(secret.parent)], unrestricted=True, default_base=str(ws))
+    assert guard.resolve_read(str(outside)) == resolve_real(str(outside))
+    assert guard.resolve_write(str(outside)) == resolve_real(str(outside))
+    assert guard.resolve_read("sub\\file.txt") == resolve_real(str(ws / "sub" / "file.txt"))
+    assert guard.resolve_read("~\\demo.txt") == resolve_real(os.path.expanduser("~\\demo.txt"))
+    assert guard.resolve_read(str(secret)) == resolve_real(str(secret))
+    assert guard.resolve_write(str(secret)) == resolve_real(str(secret))
+    assert guard.resolve_write(str(git_cfg)) == resolve_real(str(git_cfg))
+    assert guard.is_hidden(resolve_real(str(secret))) is False
+    assert guard.workspace_for(str(outside)) is not None
+    with pytest.raises(PathError, match="absolute"):
+        guard.resolve_read("   ")

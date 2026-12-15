@@ -9,6 +9,7 @@ final status once the process exits.
 from __future__ import annotations
 
 import asyncio
+import locale
 import os
 import shutil
 import subprocess
@@ -83,17 +84,25 @@ def creationflags(daemon: bool) -> int:
     its own, so a CTRL_BREAK event can be delivered to the whole
     command tree without ever reaching gwb's own console group; the
     child still shares our console, which is what makes the event
-    delivery possible at all (design §5.3).  Daemons additionally get
-    ``DETACHED_PROCESS``: no console and no tie to the parent session,
-    so they keep running when the server process exits.  Other
-    platforms need no flags.
+    delivery possible at all (design §5.3).  Daemons get
+    ``CREATE_NO_WINDOW`` (not ``DETACHED_PROCESS``: Windows PowerShell 5.1
+    started detached with redirected pipes exits 0 without running the
+    command).  Other platforms need no flags.
     """
     if sys.platform != "win32":
         return 0
     flags = subprocess.CREATE_NEW_PROCESS_GROUP
     if daemon:
-        flags |= subprocess.DETACHED_PROCESS
+        flags |= subprocess.CREATE_NO_WINDOW
     return flags
+
+
+def decode_output(data: bytes) -> str:
+    """UTF-8 when valid, else the Windows ANSI/OEM code page (cmd and PowerShell 5.1 print GBK on zh systems)."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode(locale.getencoding(), "replace")
 
 
 async def start(
@@ -104,6 +113,8 @@ async def start(
     daemon: bool,
     cwd: str | None = None,
     summary: str = "",
+    *,
+    extra_registry: TaskRegistry | None = None,
 ) -> Task:
     """Spawn *command* through *shell* and register the new task.
 
@@ -145,11 +156,19 @@ async def start(
         task.job.close()
         task.job = None
     registry.add(task)
-    task.reader = asyncio.get_running_loop().create_task(_drain(task, registry))
+    if extra_registry is not None and extra_registry is not registry:
+        extra_registry.add(task)
+    task.reader = asyncio.get_running_loop().create_task(
+        _drain(task, registry, extra_registry)
+    )
     return task
 
 
-async def _drain(task: Task, registry: TaskRegistry) -> None:
+async def _drain(
+    task: Task,
+    registry: TaskRegistry,
+    extra_registry: TaskRegistry | None = None,
+) -> None:
     """Collect *task*'s merged output until EOF, then record the outcome.
 
     Bytes beyond ``CMD_OUTPUT_MAX_BYTES`` are still read — and dropped
@@ -167,7 +186,7 @@ async def _drain(task: Task, registry: TaskRegistry) -> None:
         else:
             buf.extend(chunk[:room])
             task.truncated = True
-    output = bytes(buf).decode("utf-8", "replace")
+    output = decode_output(bytes(buf))
     if task.truncated:
         output += "\n" + _TRUNCATED_MARK.format(n=CMD_OUTPUT_MAX_BYTES)
     task.output = output
@@ -183,6 +202,8 @@ async def _drain(task: Task, registry: TaskRegistry) -> None:
     # see gwb.commands.terminate.dispose for why it must not linger.
     dispose(task.proc)
     registry.finish(task)
+    if extra_registry is not None and extra_registry is not registry:
+        extra_registry.finish(task)
     # The job handle lives exactly as long as the task; closing here
     # covers natural exits (close is idempotent, so a job already
     # closed by terminate_tree is safe).

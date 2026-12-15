@@ -26,7 +26,10 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=2.3,<3",
+    "pillow>=10.0",
+    "playwright>=1.45",
     "pypdf>=5.0",
+    "pywin32>=306; sys_platform == 'win32'",
     "textual>=8.2.8",
     "uvicorn>=0.31.1",
 ]

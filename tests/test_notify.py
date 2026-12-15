@@ -102,3 +102,30 @@ def test_toast_failure_and_success_recorded_in_audit(monkeypatch):
     notify._send_script("echo 1", label="app-y", audit=audit)
     assert notify.last_toast_error() is None
     assert audit.recent(5)[-1]["ok"] is True
+
+
+def test_notify_message_strips_web_launch_url(monkeypatch):
+    plain = notify._build_ps_toast("T", "B", "", "gwb.bridge")
+    assert "<toast><visual>" in plain
+    assert "launch=" not in plain
+    assert 'activationType="protocol"' not in plain
+
+    captured: list[str] = []
+
+    class FakeThread:
+        def __init__(self, target=None, args=(), kwargs=None, **_kw):
+            self._args = args
+
+        def start(self):
+            captured.append(str(self._args[0]))
+
+    monkeypatch.setattr(notify.threading, "Thread", FakeThread)
+
+    notify.notify_message("T", "B", "http://127.0.0.1:7676/web", force=True)
+    notify.notify_message("T", "B", "https://bridge.example.com/web/", force=True)
+    notify.notify_message("T", "B", "https://example.com/report", force=True)
+
+    assert len(captured) == 3
+    assert "launch=" not in captured[0]
+    assert "launch=" not in captured[1]
+    assert 'launch="https://example.com/report"' in captured[2]

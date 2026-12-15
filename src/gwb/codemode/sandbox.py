@@ -9,7 +9,8 @@ INJECTED = ("tools", "json", "print")
 JSON_ATTRS = {"loads", "dumps"}
 _METHOD_TYPES = (str, list, dict, set, tuple, int, float, bytes)
 _REJECTED = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
-              ast.With, ast.AsyncWith, ast.AsyncFor, ast.Global, ast.Nonlocal, ast.Yield, ast.YieldFrom)
+              ast.With, ast.AsyncWith, ast.AsyncFor, ast.Global, ast.Nonlocal, ast.Yield, ast.YieldFrom,
+              ast.Match)  # match-class keyword patterns read attributes (e.g. __globals__) without ast.Attribute
 
 EXCEPTION_NAMES = frozenset(n for n in dir(_builtins)
                              if isinstance(getattr(_builtins, n), type)

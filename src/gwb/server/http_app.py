@@ -20,11 +20,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import socket
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
+import anyio
+from anyio.abc import TaskStatus
 import uvicorn
 from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
 from mcp.server.auth.middleware.bearer_auth import (
@@ -40,9 +43,15 @@ from mcp.server.auth.settings import (
     ClientRegistrationOptions,
     RevocationOptions,
 )
+from mcp.server.streamable_http import SESSION_ID_PATTERN, StreamableHTTPServerTransport
 from mcp.server.streamable_http_manager import (
+    Connection,
+    JSONRPCDispatcher,
+    MCP_SESSION_ID_HEADER,
     StreamableHTTPASGIApp,
     StreamableHTTPSessionManager,
+    authorization_context,
+    serve_connection,
 )
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
@@ -77,6 +86,27 @@ def pick_port(cfg: Config, attempts: int = MAX_PORT_ATTEMPTS) -> int:
     lingering socket.  All *attempts* busy raise :class:`ConfigError`.
     """
     host = cfg.bind_host()
+    if cfg.connect == "public":
+        # Fixed public port: retry brief TIME_WAIT on restarts, never drift silently to +1.
+        for idx in range(6):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                try:
+                    sock.bind((host, cfg.listen_port))
+                except OSError:
+                    if idx < 5:
+                        time.sleep(0.25)
+                    continue
+                return cfg.listen_port
+        raise ConfigError(
+            t(
+                "serve.all_ports_busy",
+                cfg.language,
+                start=cfg.listen_port,
+                end=cfg.listen_port,
+            )
+        )
     for port in range(cfg.listen_port, cfg.listen_port + attempts):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -177,6 +207,148 @@ class _RequireAnyScopeMiddleware(RequireAuthMiddleware):
         await self.app(scope, receive, send)
 
 
+class _DrainBodyMiddleware:
+    """Drain small unconsumed HTTP bodies before sending >=400 responses so Keep-Alive stays clean."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        body_done = False
+
+        async def wrapped_receive() -> dict:
+            nonlocal body_done
+            msg = await receive()
+            mtype = msg.get("type")
+            if mtype == "http.disconnect" or (
+                mtype == "http.request" and not msg.get("more_body", False)
+            ):
+                body_done = True
+            return msg
+
+        async def wrapped_send(message: dict) -> None:
+            nonlocal body_done
+            if (
+                message.get("type") == "http.response.start"
+                and int(message.get("status", 200)) >= 400
+                and not body_done
+            ):
+                drained = 0
+                try:
+                    while not body_done and drained <= 65536:
+                        msg = await asyncio.wait_for(wrapped_receive(), timeout=0.5)
+                        if msg.get("type") == "http.request":
+                            drained += len(msg.get("body") or b"")
+                except Exception:
+                    pass
+                if not body_done or drained > 65536:
+                    headers = list(message.get("headers") or [])
+                    headers.append((b"connection", b"close"))
+                    message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, wrapped_receive, wrapped_send)
+
+
+class _ResumableSessionManager(StreamableHTTPSessionManager):
+    """Auto-resume valid Mcp-Session-Id after server restart or idle eviction instead of 404."""
+
+    async def _handle_stateful_request(
+        self, scope: dict, receive: Callable, send: Callable
+    ) -> None:
+        request = Request(scope, receive)
+        sid = request.headers.get(MCP_SESSION_ID_HEADER)
+        if (
+            sid is None
+            or sid in self._server_instances
+            or not SESSION_ID_PATTERN.fullmatch(sid)
+        ):
+            await super()._handle_stateful_request(scope, receive, send)
+            return
+
+        if request.method == "DELETE":
+            resp = JSONResponse({"ok": True}, status_code=200)
+            await resp(scope, receive, send)
+            return
+
+        if request.method not in ("POST", "GET"):
+            await super()._handle_stateful_request(scope, receive, send)
+            return
+
+        user = scope.get("user")
+        requestor = (
+            authorization_context(user) if isinstance(user, AuthenticatedUser) else None
+        )
+        async with self._session_creation_lock:
+            if sid not in self._server_instances:
+                if (
+                    self.max_sessions is not None
+                    and len(self._server_instances) >= self.max_sessions
+                ):
+                    resp = JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32603, "message": "Too many open sessions"},
+                        },
+                        status_code=503,
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+                http_transport = StreamableHTTPServerTransport(
+                    mcp_session_id=sid,
+                    is_json_response_enabled=self.json_response,
+                    event_store=self.event_store,
+                    security_settings=self.security_settings,
+                    retry_interval=self.retry_interval,
+                    idle_timeout=self.session_idle_timeout,
+                )
+                if requestor is not None:
+                    self._session_owners[sid] = requestor
+                self._server_instances[sid] = http_transport
+
+                async def run_resumed(
+                    *, task_status: TaskStatus[None] = anyio.TASK_STATUS_IGNORED
+                ) -> None:
+                    async with http_transport.connect() as streams:
+                        read_stream, write_stream = streams
+                        task_status.started()
+                        try:
+                            idle_scope = http_transport.idle_scope
+                            if idle_scope is None:
+                                idle_scope = anyio.CancelScope()
+                            with idle_scope:
+                                conn_dispatcher: JSONRPCDispatcher[Any] = JSONRPCDispatcher(
+                                    read_stream,
+                                    write_stream,
+                                    inline_methods=frozenset({"initialize"}),
+                                )
+                                conn = Connection.for_loop(conn_dispatcher, session_id=sid)
+                                conn.initialized.set()
+                                await serve_connection(
+                                    self.app,
+                                    conn_dispatcher,
+                                    connection=conn,
+                                    lifespan_state=self._lifespan_state,
+                                )
+                        except Exception:
+                            logging.getLogger(__name__).exception(
+                                "Resumed session %s crashed", sid
+                            )
+                        finally:
+                            await self._discard_session(sid, http_transport)
+
+                assert self._task_group is not None
+                await self._task_group.start(run_resumed)
+
+        await super()._handle_stateful_request(scope, receive, send)
+
+
 def build_http_app(
     ctx: AppContext,
     cfg: Config,
@@ -198,10 +370,10 @@ def build_http_app(
     mounts around ``/mcp`` (requiring ``gemini-win-bridge``) and
     ``/mcp/readonly`` (accepting ``server:read`` or ``gemini-win-bridge``).
     """
-    server, _ = build_server(ctx)
+    server, dispatcher = build_server(ctx)
     ro_server, _ = build_server(ctx, readonly=True)
     security = allowed_hosts_for(cfg, hostnames or [])
-    ro_session_manager = StreamableHTTPSessionManager(
+    ro_session_manager = _ResumableSessionManager(
         app=ro_server,
         json_response=False,
         stateless=False,
@@ -265,16 +437,32 @@ def build_http_app(
         custom_starlette_routes=routes,
         session_idle_timeout=1800,
     )
-    main_lifespan = app.router.lifespan_context
+    main_session_manager = _ResumableSessionManager(
+        app=server,
+        json_response=False,
+        stateless=False,
+        security_settings=security,
+        session_idle_timeout=1800,
+    )
+    server._session_manager = main_session_manager
+    for route in app.routes:
+        if getattr(route, "path", None) == "/mcp":
+            ep = getattr(route, "endpoint", None)
+            if hasattr(ep, "session_manager"):
+                ep.session_manager = main_session_manager
+            elif hasattr(ep, "app") and hasattr(ep.app, "session_manager"):
+                ep.app.session_manager = main_session_manager
 
     @contextlib.asynccontextmanager
     async def _combined_lifespan(starlette_app):
         async with contextlib.AsyncExitStack() as stack:
-            await stack.enter_async_context(main_lifespan(starlette_app))
+            await stack.enter_async_context(main_session_manager.run())
             await stack.enter_async_context(ro_session_manager.run())
+            dispatcher.resume_pending_auto_continue()
             yield
 
     app.router.lifespan_context = _combined_lifespan
+    app.add_middleware(_DrainBodyMiddleware)
     return app
 
 

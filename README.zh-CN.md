@@ -3,31 +3,27 @@
 [English](README.md) | [中文](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CI](https://github.com/shiyuanzheng/gemini-win-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/shiyuanzheng/gemini-win-bridge/actions/workflows/ci.yml)
+[![CI](https://github.com/kujou1231-byte/gemini-win-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/kujou1231-byte/gemini-win-bridge/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](pyproject.toml)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)](pyproject.toml)
 
-Windows 原生 MCP 服务：让网页版 Gemini 读写本地文件、在工作区内运行命令。
-远程连接支持三种方式（Tailscale、Cloudflare 快速隧道、自有公网地址）；所有危险命令
-必须经 owner 批准后才会执行。
+> **致谢上游**：本项目基于 [`shiyuanzheng/gemini-win-bridge`](https://github.com/shiyuanzheng/gemini-win-bridge)（[MIT License](LICENSE)）深度二次开发增强。
+
+Windows 原生 MCP 服务：让网页版 / 桌面版 Gemini 读写本地文件、运行命令、编排多步后台任务并控制隔离浏览器与桌面。
+远程连接沿用原版三种方式（Tailscale、Cloudflare 快速隧道、自有公网地址）；支持危险命令审批、紧急只读熔断与审计留痕。
 
 ## 功能特性
 
-- **14 个 MCP 工具**：`read_file`、`write_file`、`edit_file`、`list_dir`、
-  `read_files`、`project_summary`、`grep_search`、`find_by_name`、
-  `run_command`、`manage_task`、`execute`、`poll_execution`、
-  `cancel_execution`、`server_info`。
-- **工作区白名单 + 敏感路径黑名单**：文件工具只碰配置的工作区根目录，凭据目录
-  （`.ssh`、`.aws` 等）一律拒绝。
-- **危险命令拦截（Git Bash / PowerShell / cmd 三套语法）**：按 shell 完整解析
-  命令行（而非字符串搜索），覆盖包装器、变量展开与嵌套 shell。
-- **owner 审批页 `/web`**：被拦截的命令生成待审批项，owner 在浏览器里批准，
-  模型用 `Confirm=true` 重试。
-- **会话写认领 + 审计**：两个会话不会写同一路径；最近 200 次工具调用留痕。
-- **Code Mode（`execute`）**：带工具回调的沙箱 Python 片段，用于多文件批量操作。
+- **核心文件、检索、命令与 Code Mode**：`read_file`、`write_file`、`edit_file`、`patch_file`、`list_dir`、`read_files`、`project_summary`、`grep_search`、`find_by_name`、`run_command`、`manage_task`、`execute`、`poll_execution`、`cancel_execution`、`server_info`，以及持久化工作区记忆（`memory_read` / `memory_update`）。
+- **单标签页防风控自动化与自动续跑**：在隔离 `9222` Edge 中常驻单个工作页并通过 SPA 内点击切换会话，带租约互斥锁、人机验证（`google.com/sorry`）冷却熔断，以及显式续跑的无锁退避重试。
+- **全自动编排套件**：`autopilot_run`（本地多步流水线）、`task_watcher`（零 Token 后台事件/任务完成自动回推）、`goal_loop`（条件驱动多轮循环）、`dual_pipeline`（Git worktree 隔离计划/执行/审查）与 `swarm_board`（本地共享公屏多 Agent 协作）。
+- **开发与系统扩展**：`git_worktree`、`checkpoint`、`mcp_bridge`（桥接其他本地 stdio/HTTP MCP 服务）、`browser_inspect`/`browser_act`、`desktop_inspect`/`desktop_act`、`web_fetch`、`notify_user`、`rules_skills` 与 `schedule_task`（Windows 计划任务与定时唤醒）。
+- **工作区白名单 + 敏感路径黑名单**：文件工具只碰配置的工作区根目录，凭据目录（`.ssh`、`.aws` 等）一律拒绝。
+- **危险命令拦截（Git Bash / PowerShell / cmd 三套语法）**：按 shell 完整解析命令行，覆盖包装器、变量展开与嵌套 shell。
+- **owner 审批页 `/web`**：被拦截的命令生成待审批项，owner 在浏览器里批准，模型用 `Confirm=true` 重试。
+- **会话写认领 + 磁盘审计**：两个会话不会同时写同一路径；所有工具调用持久化写入本地审计日志。
 - **远程连接的 OAuth 2.1**：动态客户端注册 + 口令授权页，无需外部身份提供商。
-- **交互式 TUI 向导 + 单文件 exe**：一条 `gwb` 命令完成配置；发布版 exe 无需
-  安装 Python。
+- **交互式 TUI 向导 + 单文件 exe**：一条 `gwb` 命令完成配置；发布版 exe 无需安装 Python。
 
 ## 要求
 

@@ -79,7 +79,7 @@ def apply_patches(
     for h in hunks:
         grouped.setdefault(h.path, []).append(h)
 
-    planned: list[tuple[str, bytes]] = []
+    planned: list[tuple[str, bytes, bytes]] = []
     for path, file_hunks in grouped.items():
         try:
             with open(path, "rb") as f:
@@ -98,16 +98,28 @@ def apply_patches(
             raise PathError(
                 f"{path} contains NUL bytes; patch refused to avoid corruption"
             )
-        crlf = "\r\n" in text
+        crlf_count = text.count("\r\n")
+        lf_only_count = text.count("\n") - crlf_count
+        use_crlf = crlf_count > 0 and crlf_count >= lf_only_count
         norm = text.replace("\r\n", "\n")
         for hunk in file_hunks:
             norm = _apply_hunk_text(norm, hunk)
-        out = norm.replace("\n", "\r\n") if crlf else norm
+        out = norm.replace("\n", "\r\n") if use_crlf else norm
         data = (_BOM if has_bom else b"") + out.encode("utf-8")
-        planned.append((path, data))
+        planned.append((path, raw, data))
 
-    for path, data in planned:
-        if callable(before_write):
-            before_write(path)
-        atomic_write(path, data)
-    return [p for p, _ in planned]
+    written: list[tuple[str, bytes]] = []
+    try:
+        for path, raw, data in planned:
+            if callable(before_write):
+                before_write(path)
+            atomic_write(path, data)
+            written.append((path, raw))
+    except Exception:
+        for prev_path, prev_raw in reversed(written):
+            try:
+                atomic_write(prev_path, prev_raw)
+            except Exception:
+                pass
+        raise
+    return [p for p, _, _ in planned]

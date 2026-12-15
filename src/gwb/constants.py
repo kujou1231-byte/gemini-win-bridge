@@ -42,6 +42,7 @@ GREP_MAX_HITS = 100
 GREP_FILE_MAX_BYTES = 10 * MIB
 GREP_LINE_MAX_CHARS = 240
 FIND_MAX_HITS = 100
+SEARCH_TIME_BUDGET_S = 20.0
 
 # --- Command execution ----------------------------------------------------
 CMD_OUTPUT_MAX_BYTES = 10240
@@ -59,9 +60,9 @@ AUDIT_RETENTION_DAYS = 14
 AUDIT_FILE_MAX_BYTES = 10 * MIB
 
 # --- Code-mode (funnel) ----------------------------------------------------
-CODEMODE_MAX_CALLS = 64
+CODEMODE_MAX_CALLS = 500
 CODEMODE_MAX_CONCURRENT = 6
-CODEMODE_TIMEOUT_S = 120
+CODEMODE_TIMEOUT_S = 300
 CODEMODE_KEEP = 32
 CODEMODE_LOG_MAX = 200
 CODEMODE_LOG_CHARS = 2000
@@ -85,3 +86,15 @@ IDLE_STALE_WARN_S = 1800
 # --- Traversal and shells --------------------------------------------------
 SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", "dist"})
 SHELLS = ("git-bash", "powershell", "cmd")
+
+# --- Web turn-limit auto-continue ------------------------------------------
+TURN_CALL_WARN_AT = 5
+TURN_AUTO_CONTINUE_AT = 1
+TURN_WINDOW_GAP_S = 300.0
+TURN_AUTO_CONTINUE_DEBOUNCE_S = 25.0
+TURN_AUTO_CONTINUE_MAX_HOPS = 30
+# Re-check after the model's last tool call: the final reply and cross-device sync can lag well past one debounce.
+TURN_AUTO_CONTINUE_RETRY_DELAYS_S = (35.0, 50.0, 90.0)
+# Wake the chat when a background run_command/execute it left running finishes (daemons never count).
+TURN_BG_POLL_S = 2.0
+TURN_BG_WAIT_MAX_S = 1800.0

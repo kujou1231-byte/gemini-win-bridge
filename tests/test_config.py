@@ -129,3 +129,38 @@ def test_permission_mode_validation_and_persistence(cfg_dir):
         assert load_config().permission_mode == mode
     with pytest.raises(ConfigError):
         parse_config({"workspace": [ABS], "permissionMode": "unsafe"})
+
+
+def test_unrestricted_paths_validation_and_persistence(cfg_dir):
+    default_cfg = parse_config({"workspace": [ABS]})
+    assert default_cfg.unrestricted_paths is False
+
+    cfg = set_config_value("unrestrictedPaths", "true")
+    assert cfg.unrestricted_paths is True
+    assert load_config().unrestricted_paths is True
+
+    cfg = set_config_value("unrestrictedPaths", "false")
+    assert cfg.unrestricted_paths is False
+    assert load_config().unrestricted_paths is False
+
+    with pytest.raises(ConfigError):
+        parse_config({"workspace": [ABS], "unrestrictedPaths": "yes"})
+    with pytest.raises(ConfigError):
+        set_config_value("unrestrictedPaths", "maybe")
+
+
+def test_auto_continue_on_turn_limit_validation_and_persistence(cfg_dir):
+    default_cfg = parse_config({"workspace": [ABS]})
+    assert default_cfg.auto_continue_on_turn_limit is False
+
+    cfg = set_config_value("autoContinueOnTurnLimit", "true")
+    assert cfg.auto_continue_on_turn_limit is True
+    assert load_config().auto_continue_on_turn_limit is True
+
+    cfg = set_config_value("autoContinueOnTurnLimit", "false")
+    assert cfg.auto_continue_on_turn_limit is False
+
+    with pytest.raises(ConfigError):
+        parse_config({"workspace": [ABS], "autoContinueOnTurnLimit": "yes"})
+    with pytest.raises(ConfigError):
+        set_config_value("autoContinueOnTurnLimit", "maybe")

@@ -8,7 +8,9 @@ which entrance a call came through.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from gwb.config import Config, config_dir, parse_config
 from gwb.constants import AUDIT_MAX, SESSION_IDLE_S
@@ -63,8 +65,19 @@ class AppContext:
             self.config.workspace,
             sensitive_paths(config_dir()),
             lang=self.lang,
+            unrestricted=self.config.unrestricted_paths,
+            default_base=_default_base_for(self.config.workspace),
         )
         return list(self.config.workspace)
+
+
+def _default_base_for(roots: list[str]) -> str:
+    """First existing non-drive-root workspace, or the user's home directory."""
+    for root in roots:
+        norm = os.path.normpath(root)
+        if os.path.dirname(norm) != norm and os.path.isdir(norm):
+            return root
+    return str(Path.home())
 
 
 def make_context(
@@ -81,7 +94,13 @@ def make_context(
     """
     return AppContext(
         config=cfg,
-        guard=PathGuard(cfg.workspace, sensitive_paths(config_dir()), lang=cfg.language),
+        guard=PathGuard(
+            cfg.workspace,
+            sensitive_paths(config_dir()),
+            lang=cfg.language,
+            unrestricted=cfg.unrestricted_paths,
+            default_base=_default_base_for(cfg.workspace),
+        ),
         sessions=SessionStore(
             SESSION_IDLE_S,
             claim_lease_s=cfg.claim_lease_s,

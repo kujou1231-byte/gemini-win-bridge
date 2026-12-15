@@ -38,3 +38,13 @@ def test_corrupt_office_and_pdf_raise_path_error(ws):
         bad.write_bytes(b"not a valid archive or pdf")
         with pytest.raises(PathError):
             read_file(str(bad))
+
+
+def test_repair_gbk_mojibake_only_touches_mojibake_pages():
+    from gwb.files.extract import _repair_gbk_mojibake
+
+    mojibake = " ".join(ch.encode("gbk").decode("latin-1") for ch in "实践论（一九三七年）")
+    assert _repair_gbk_mojibake(mojibake) == "实践论（一九三七年）"
+    french = "Le café naïve est très élégant à Paris"
+    assert _repair_gbk_mojibake(french) == french
+    assert _repair_gbk_mojibake("已经是中文 abc") == "已经是中文 abc"

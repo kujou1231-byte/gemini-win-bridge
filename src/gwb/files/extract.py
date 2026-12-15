@@ -13,6 +13,26 @@ from pypdf.errors import PdfReadError
 from gwb.files.paths import PathError
 
 EXTRACTABLE_EXTS = frozenset({".docx", ".xlsx", ".pptx", ".pdf"})
+_LATIN1_HIGH_RE = re.compile(r"[\xa1-\xfe]")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_CJK_GAP_RE = re.compile(r"(?<=[\u3000-\u9fff\uff00-\uffef])[ \t]+(?=[\u3000-\u9fff\uff00-\uffef])")
+
+
+def _gbk_token(tok: str) -> str:
+    try:
+        return tok.encode("latin-1").decode("gbk")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return tok
+
+
+def _repair_gbk_mojibake(txt: str) -> str:
+    """Re-decode pages that pypdf returned as Latin-1 mojibake of GBK bytes (Chinese fonts without ToUnicode)."""
+    visible = re.sub(r"\s", "", txt)
+    # Gate on a mostly-high-Latin-1 page with no real CJK, so genuine Latin-1 text (French etc.) is never touched.
+    if not visible or _CJK_RE.search(visible) or len(_LATIN1_HIGH_RE.findall(visible)) < 0.3 * len(visible):
+        return txt
+    fixed = re.sub(r"\S+", lambda m: _gbk_token(m.group()), txt)
+    return _CJK_GAP_RE.sub("", fixed)
 _XLSX_MAX_ROWS_PER_SHEET = 200
 
 
@@ -141,7 +161,7 @@ def _extract_pdf(path: str) -> str:
         pages: list[str] = []
         for idx, page in enumerate(reader.pages, start=1):
             pages.append(f"--- Page {idx} ---")
-            txt = (page.extract_text() or "").strip()
+            txt = _repair_gbk_mojibake((page.extract_text() or "").strip())
             if txt:
                 pages.append(txt)
         return "\n".join(pages)

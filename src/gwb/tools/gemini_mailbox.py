@@ -1,0 +1,206 @@
+"""Session registry, title formatting, and MainChatMailbox queue for Gemini Web."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from gwb.config import config_dir
+from gwb.files.write import atomic_write
+from gwb.tools.dispatcher import ToolError
+
+MAIN_CHAT_PREFIX = "【主对话】"
+_CHAT_ID_RE = re.compile(r"/app/([A-Za-z0-9_-]{6,})")
+MAILBOX_LOCK = threading.Lock()
+
+
+def _sessions_path() -> Path:
+    d = config_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "web_sessions.json"
+
+
+def _load_sessions() -> list[dict[str, Any]]:
+    path = _sessions_path()
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _save_sessions(records: list[dict[str, Any]]) -> None:
+    try:
+        atomic_write(
+            str(_sessions_path()),
+            json.dumps(records[-200:], ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+    except OSError:
+        pass
+
+
+def _upsert_session(
+    chat_id: str,
+    *,
+    parent_session: str,
+    role: str,
+    title: str,
+    url: str,
+) -> None:
+    if not chat_id:
+        return
+    records = [r for r in _load_sessions() if r.get("chatId") != chat_id]
+    records.append(
+        {
+            "chatId": chat_id,
+            "parentSession": parent_session,
+            "role": role,
+            "title": title,
+            "url": url,
+            "updatedAt": time.time(),
+        }
+    )
+    _save_sessions(records)
+
+
+def _remove_sessions(chat_ids: set[str]) -> None:
+    if not chat_ids:
+        return
+    records = [r for r in _load_sessions() if r.get("chatId") not in chat_ids]
+    _save_sessions(records)
+
+
+def _extract_chat_id(url: str | None) -> str | None:
+    if not url:
+        return None
+    m = _CHAT_ID_RE.search(url)
+    return m.group(1) if m else None
+
+
+def _format_main_title(base_title: str) -> str:
+    base = re.sub(r"\s+", " ", (base_title or "").strip())
+    if base.startswith(MAIN_CHAT_PREFIX):
+        return base[:60]
+    if not base:
+        return MAIN_CHAT_PREFIX
+    max_base = max(4, 60 - len(MAIN_CHAT_PREFIX))
+    if len(base) > max_base:
+        base = base[: max_base - 1].rstrip() + "…"
+    return f"{MAIN_CHAT_PREFIX}{base}"
+
+
+def _format_child_title(base_title: str, parent_session: str, role: str) -> str:
+    clean_parent = re.sub(r"[\[\]|\r\n]+", "", parent_session or "GWB").strip() or "GWB"
+    clean_role = re.sub(r"[\[\]|\r\n]+", "", role or "Agent").strip() or "Agent"
+    base = re.sub(r"\s+", " ", (base_title or "").strip())
+    if base.startswith("↳ [子|") or f"[子|{clean_parent}/" in base:
+        return base[:60]
+    prefix = f"↳ [子|{clean_parent}/{clean_role}] "
+    if len(prefix) >= 52:
+        prefix = f"↳ [子|{clean_parent[:16]}/{clean_role[:12]}] "
+    max_base = max(4, 60 - len(prefix))
+    if not base:
+        base = clean_role
+    if len(base) > max_base:
+        base = base[: max_base - 1].rstrip() + "…"
+    return f"{prefix}{base}"
+
+
+def _mailbox_path(chat_id: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", (chat_id or "").strip()) or "default"
+    return config_dir() / "mailbox" / f"{safe}.jsonl"
+
+
+def enqueue_main_chat_message(chat_id: str, sender: str, body: str) -> dict[str, Any]:
+    """Append a pending callback message to the MainChatMailbox queue."""
+    if not chat_id or not body.strip():
+        raise ToolError("chat_id and non-empty body are required")
+    entry = {
+        "id": uuid.uuid4().hex[:8],
+        "ts": time.time(),
+        "sender": str(sender or "Agent").strip() or "Agent",
+        "body": body.strip(),
+    }
+    path = _mailbox_path(chat_id)
+    with MAILBOX_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
+def _read_mailbox_unlocked(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    items: list[dict[str, Any]] = []
+    for line in raw_lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict) and obj.get("body"):
+                items.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return items
+
+
+def peek_mailbox_messages(chat_id: str) -> list[dict[str, Any]]:
+    """Read queued messages for *chat_id* without removing them from disk."""
+    path = _mailbox_path(chat_id)
+    with MAILBOX_LOCK:
+        return _read_mailbox_unlocked(path)
+
+
+def ack_mailbox_messages(chat_id: str, sent_ids: set[str]) -> None:
+    """Remove only the acknowledged message IDs from *chat_id*'s mailbox."""
+    if not sent_ids:
+        return
+    path = _mailbox_path(chat_id)
+    with MAILBOX_LOCK:
+        if not path.exists():
+            return
+        remaining = [
+            obj for obj in _read_mailbox_unlocked(path) if obj.get("id") not in sent_ids
+        ]
+        body = "".join(json.dumps(obj, ensure_ascii=False) + "\n" for obj in remaining)
+        atomic_write(str(path), body.encode("utf-8"))
+
+
+def drain_mailbox_messages(chat_id: str) -> list[dict[str, Any]]:
+    """Atomically read and clear all queued messages for a main chat."""
+    path = _mailbox_path(chat_id)
+    with MAILBOX_LOCK:
+        items = _read_mailbox_unlocked(path)
+        if path.exists():
+            atomic_write(str(path), b"")
+    return items
+
+
+def coalesce_mailbox_messages(items: list[dict[str, Any]]) -> str:
+    """Merge 1..N queued messages into a single appended prompt for the main chat."""
+    if not items:
+        return ""
+    if len(items) == 1:
+        item = items[0]
+        body = str(item.get("body", "")).strip()
+        if item.get("sender") == "AutoContinue":
+            return body
+        return f"[子任务汇报 · {item.get('sender', 'Agent')}]\n{body}"
+    lines = [f"[汇总 {len(items)} 条后台汇报 — 统一追加到主对话末尾]"]
+    for idx, item in enumerate(items, 1):
+        body = str(item.get("body", "")).strip()
+        if item.get("sender") == "AutoContinue":
+            lines.append(f"{idx}. {body}")
+        else:
+            lines.append(f"{idx}. [{item.get('sender', 'Agent')}] {body}")
+    return "\n\n".join(lines)

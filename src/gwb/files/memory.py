@@ -219,6 +219,10 @@ def update_memory(
         )
 
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        (path.parent / "workspace.txt").write_text(real_ws, encoding="utf-8")
+    except OSError:
+        pass
     if path.exists() and before_write is not None:
         before_write(str(path))
     tmp = path.with_suffix(".md.tmp")
@@ -232,3 +236,59 @@ def update_memory(
         "bytes": len(encoded),
         "path": str(path),
     }
+
+
+def list_all_memories(
+    cfg_dir: Path,
+    known_roots: list[str] | None = None,
+    *,
+    limit: int = 20,
+) -> list[dict]:
+    """Return existing workspace memories ordered newest-first by mtime."""
+    root = cfg_dir / "workspace-memory"
+    if not root.is_dir():
+        return []
+    hash_to_ws = {workspace_hash(r): resolve_real(r) for r in (known_roots or [])}
+    files: list[tuple[float, Path]] = []
+    for sub in root.iterdir():
+        if not sub.is_dir():
+            continue
+        mf = sub / "memory.md"
+        if mf.is_file():
+            try:
+                files.append((mf.stat().st_mtime, mf))
+            except OSError:
+                continue
+    files.sort(key=lambda item: item[0], reverse=True)
+    items: list[dict] = []
+    for _, mf in files[:limit]:
+        try:
+            raw = mf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        ws_file = mf.parent / "workspace.txt"
+        ws_name = ""
+        if ws_file.is_file():
+            try:
+                ws_name = ws_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                ws_name = ""
+        if not ws_name:
+            ws_name = hash_to_ws.get(mf.parent.name, "")
+        if not ws_name:
+            first_line = raw.splitlines()[0] if raw else ""
+            if first_line.startswith("# 工作区记忆 - "):
+                ws_name = first_line.split("# 工作区记忆 - ", 1)[1].strip()
+            else:
+                ws_name = mf.parent.name
+        last_updated, sections = parse_sections(raw)
+        items.append(
+            {
+                "exists": True,
+                "workspace": ws_name,
+                "last_updated": last_updated,
+                "next_step": sections.get("下一步", ""),
+                "content": raw,
+            }
+        )
+    return items

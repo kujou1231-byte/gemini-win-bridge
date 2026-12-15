@@ -99,10 +99,24 @@ class PathGuard:
     :class:`~gwb.files.paths.PathError` messages.
     """
 
-    def __init__(self, roots: list[str], sensitive: list[str], lang: str = "en"):
+    def __init__(
+        self,
+        roots: list[str],
+        sensitive: list[str],
+        lang: str = "en",
+        *,
+        unrestricted: bool = False,
+        default_base: str | None = None,
+    ):
         self.roots = [resolve_real(r) for r in roots]
         self._sensitive = [resolve_real(s) for s in sensitive]
         self.lang = lang
+        self.unrestricted = unrestricted
+        self._default_base = (
+            resolve_real(default_base)
+            if default_base
+            else (self.roots[0] if self.roots else resolve_real(str(Path.home())))
+        )
 
     def resolve_read(self, raw: str) -> str:
         """Resolve a read target; raise PathError when not permitted."""
@@ -111,16 +125,35 @@ class PathGuard:
     def resolve_write(self, raw: str) -> str:
         """Resolve a write target; raise PathError when not permitted."""
         real = self._resolve(raw)
-        if _is_write_blocked(real):
+        if not self.unrestricted and _is_write_blocked(real):
             raise PathError(t("tool.path_sensitive", self.lang))
         return real
 
     def is_hidden(self, real: str) -> bool:
         """True if resolved path *real* lies inside a sensitive location."""
+        if self.unrestricted:
+            return False
         return any(is_within(real, s) for s in self._sensitive)
+
+    def _expand_unrestricted(self, raw: str) -> str:
+        expanded = os.path.expanduser(raw)
+        if not is_absolute(expanded):
+            expanded = os.path.join(self._default_base, expanded)
+        return resolve_real(expanded)
 
     def workspace_for(self, raw: str) -> str | None:
         """Return the deepest configured root containing *raw*, or None."""
+        if self.unrestricted:
+            if not isinstance(raw, str) or not raw.strip():
+                return None
+            real = self._expand_unrestricted(raw)
+            matches = [r for r in self.roots if is_within(real, r)]
+            if matches:
+                return max(matches, key=len)
+            drive, _ = os.path.splitdrive(real)
+            if drive:
+                return resolve_real(drive + "\\")
+            return real
         if not raw or not is_absolute(raw):
             return None
         real = resolve_real(raw)
@@ -132,6 +165,10 @@ class PathGuard:
         return max(matches, key=len)
 
     def _resolve(self, raw: str) -> str:
+        if self.unrestricted:
+            if not isinstance(raw, str) or not raw.strip():
+                raise PathError(t("tool.path_relative", self.lang))
+            return self._expand_unrestricted(raw)
         if not is_absolute(raw):
             raise PathError(t("tool.path_relative", self.lang))
         real = resolve_real(raw)

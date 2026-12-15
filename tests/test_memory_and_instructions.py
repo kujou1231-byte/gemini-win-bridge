@@ -12,7 +12,7 @@ from gwb.config import Config
 from gwb.constants import INSTRUCTIONS_VERSION, MEMORY_MAX_BYTES
 from gwb.context import make_context
 from gwb.files.history import list_snapshots
-from gwb.server.app import INSTRUCTIONS, READONLY_TOOLS
+from gwb.server.app import INSTRUCTIONS, READONLY_TOOLS, instructions_for
 from gwb.server.http_app import build_http_app
 from gwb.tools.dispatcher import Dispatcher, HANDLERS
 
@@ -224,3 +224,41 @@ def test_instructions_version_logged_on_initialize(tmp_path: Path) -> None:
     init_entries = [e for e in ctx.audit.recent(50) if e.get("event") == "initialize"]
     assert init_entries
     assert INSTRUCTIONS_VERSION in init_entries[-1]["args"]
+
+
+def test_instructions_for_unrestricted_paths(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for lang, expected_marker in (
+        ("en", "unrestricted"),
+        ("zh", "非限制全盘模式"),
+    ):
+        ctx = make_context(Config(workspace=[str(ws)], language=lang, unrestricted_paths=True))
+        text = instructions_for(ctx)
+        assert expected_marker in text
+        assert "must be absolute" not in text
+        assert "路径必须是绝对 Windows 路径" not in text
+
+
+def test_memory_read_search_scope_without_query_lists_existing_workspaces(tmp_path: Path) -> None:
+    ws1 = tmp_path / "empty_ws"
+    ws2 = tmp_path / "active_ws"
+    ws1.mkdir()
+    ws2.mkdir()
+    ctx = make_context(Config(workspace=[str(ws1), str(ws2)]))
+    disp = Dispatcher(ctx, HANDLERS)
+
+    async def _run() -> None:
+        _, err = await disp.call(
+            "memory_update",
+            {"Workspace": str(ws2), "Section": "目标", "Content": "Cross-scope visible goal"},
+        )
+        assert not err
+        blocks, err2 = await disp.call("memory_read", {"Limit": 20, "SearchScope": "all"})
+        assert not err2
+        data = json.loads(blocks[0]["text"])
+        assert data["exists"] is True
+        assert data["count"] == 1
+        assert "Cross-scope visible goal" in data["content"]
+
+    anyio.run(_run)

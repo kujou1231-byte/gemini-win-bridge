@@ -47,7 +47,7 @@ from gwb.constants import (
     CODEMODE_OUTPUT_BYTES,
     CODEMODE_TIMEOUT_S,
 )
-from gwb.tools.dispatcher import ToolError
+from gwb.tools.dispatcher import ToolError, suppress_turn_count
 
 #: Bytes of slack a protocol line may occupy in the pipe reader above the
 #: output budget before ``readline`` gives up on it.  A line that big is
@@ -174,7 +174,10 @@ class ExecutionManager:
         try:
             Validator(self.dispatcher.tool_names()).validate(tree)
         except SnippetRejected as e:
-            raise ToolError(f"code rejected: {e}")
+            raise ToolError(
+                f"code rejected: {e} (Code Mode forbids import/def/with and d[k]=v assignment; "
+                "tools/json/print are pre-injected; for full Python scripts with imports use autopilot_run or run_command)"
+            )
         if self.running_count() >= CODEMODE_MAX_CONCURRENT:
             raise ToolError(
                 f"execution limit ({CODEMODE_MAX_CONCURRENT}) reached; "
@@ -365,9 +368,10 @@ class ExecutionManager:
         if call_id is None or not isinstance(name, str):
             return
         try:
-            blocks, is_error = await self.dispatcher.call(
-                name, msg.get("args") or {}, session_id=ex.session_id
-            )
+            with suppress_turn_count():
+                blocks, is_error = await self.dispatcher.call(
+                    name, msg.get("args") or {}, session_id=ex.session_id
+                )
         except Exception as e:
             blocks, is_error = [
                 {"type": "text", "text": f"internal error: {type(e).__name__}"}

@@ -124,11 +124,11 @@ async def test_image_blocks_compact_to_lengths(fake, make):
 
 async def test_tool_call_limit(fake, make):
     mgr = make()
-    ex = await mgr.start("s", 'for i in range(65):\n    await tools.read_file({})\nreturn "ok"')
-    await mgr.wait(ex, 5000)
+    ex = await mgr.start("s", 'for i in range(505):\n    await tools.read_file({})\nreturn "ok"')
+    await mgr.wait(ex, 10000)
     assert ex.status == "error"
-    assert "tool call limit (64)" in ex.error
-    assert len(fake.calls) == 64
+    assert "tool call limit (500)" in ex.error
+    assert len(fake.calls) == 500
 
 
 async def _reaped(proc, timeout_s: float = 2.0) -> None:

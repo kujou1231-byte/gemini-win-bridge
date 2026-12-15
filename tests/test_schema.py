@@ -39,8 +39,82 @@ EXPECTED: dict[str, tuple[list[str], list[str]]] = {
     ),
     "code_outline": (["Path"], ["Path"]),
     "apply_patch": (["Patches", "Confirm"], ["Patches"]),
-    "memory_read": (["Workspace"], []),
+    "memory_read": (["Workspace", "Query", "SearchScope", "Limit"], []),
     "memory_update": (["Workspace", "Section", "Content", "ChangedFiles"], ["Section", "Content"]),
+    "desktop_snapshot": (["MaxWidth", "Quality", "IncludeWindows"], []),
+    "desktop_act": (
+        ["Action", "X", "Y", "Text", "Keys", "WindowTitle", "Delta", "Clear", "PressEnter", "WaitMs", "CaptureAfter", "Steps"],
+        [],
+    ),
+    "browser_inspect": (["CdpUrl", "TabIndex", "Url", "Screenshot", "LaunchEdge", "IncludeConsole", "IncludeNetwork", "IncludeStorage", "ListenMs"], []),
+    "browser_act": (
+        ["CdpUrl", "TabIndex", "LaunchEdge", "CaptureAfter", "Action", "Url", "Selector", "Text", "Placeholder", "Label", "FilePaths", "Keys", "X", "Y", "Clear", "PressEnter", "WaitMs", "Steps"],
+        [],
+    ),
+    "schedule_task": (
+        ["Action", "Name", "Command", "Schedule", "StartTime", "Modifier", "Prompt", "ContextCommand", "Files", "ReportDir", "CdpUrl", "LaunchEdge"],
+        ["Action"],
+    ),
+    "rules_skills": (["Action", "Kind", "Name"], ["Action"]),
+    "mcp_bridge": (["Action", "Server", "Tool", "Arguments", "TimeoutSec"], ["Action"]),
+    "web_fetch": (["Url", "Method", "Body", "BypassProxy", "SaveTo", "MaxChars", "TimeoutSec"], ["Url"]),
+    "notify_user": (["Title", "Body", "Channel", "Url"], ["Title", "Body"]),
+    "gemini_web_agents": (
+        [
+            "Action",
+            "ParentSession",
+            "Tasks",
+            "ChatId",
+            "Url",
+            "NewChat",
+            "TabIndex",
+            "Prompt",
+            "Files",
+            "TimeoutSec",
+            "CloseAfter",
+            "CleanupExtraTabs",
+            "AutoRename",
+            "DeleteAfter",
+            "CloseExtraTabs",
+            "DeleteChats",
+            "OnlyRegistered",
+            "MatchSuffix",
+            "ChatIds",
+            "EnableMcp",
+            "DelaySec",
+            "CdpUrl",
+            "LaunchEdge",
+        ],
+        ["Action"],
+    ),
+    "git_worktree": (
+        ["Action", "RepoPath", "Name", "BaseRef", "AutoCommit", "CommitMessage"],
+        ["Action", "RepoPath"],
+    ),
+    "autopilot_run": (
+        ["Action", "Steps", "Workdir", "StopOnError", "Background", "NotifyOnDone", "RunId"],
+        ["Action"],
+    ),
+    "dual_pipeline": (
+        ["Action", "RepoPath", "TaskName", "Goal", "ExecutorMode", "InitialSteps", "VerifyCommand", "MaxRounds", "MinIntervalSec", "ReviewWithNewTab", "Background", "PipelineId", "CommitMessage", "CdpUrl", "LaunchEdge"],
+        ["Action"],
+    ),
+    "goal_loop": (
+        ["Action", "Name", "Goal", "Workdir", "CheckCommand", "SuccessPattern", "TargetChatId", "ContinuePrompt", "CooldownSec", "MaxRounds", "RefreshEveryRounds", "StagnationLimit", "DeleteOldOnRefresh", "NotifyOnDone", "Background", "GoalId", "EnableMcp", "CdpUrl", "LaunchEdge"],
+        ["Action"],
+    ),
+    "task_watcher": (
+        ["Action", "Name", "TargetType", "TargetId", "CallbackMode", "MainChatId", "NextInstruction", "CheckCommand", "Workdir", "WatchPath", "HealthUrl", "Host", "Port", "FailThreshold", "PollIntervalSec", "TimeoutSec", "Background", "WatcherId", "CdpUrl", "LaunchEdge"],
+        ["Action"],
+    ),
+    "swarm_board": (
+        ["Action", "SwarmId", "Goal", "WorkDir", "Members", "Sender", "Message", "MinIntervalSec", "MaxTurns", "MainChatId", "EnableMcp", "Background", "Limit", "CloseExtraTabs", "DeleteChats", "CdpUrl", "LaunchEdge"],
+        ["Action"],
+    ),
+    "workspace_checkpoint": (
+        ["Action", "Path", "Name", "MaxFileMB"],
+        ["Action", "Path"],
+    ),
 }
 
 

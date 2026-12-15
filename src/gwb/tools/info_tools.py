@@ -25,6 +25,8 @@ async def _server_info(ctx: AppContext, args: dict) -> list[dict]:
     }
     if readonly:
         info["readonly"] = True
+    if getattr(ctx.config, "unrestricted_paths", False):
+        info["unrestricted_paths"] = True
     return [text(json.dumps(info, ensure_ascii=False))]
 
 

@@ -158,3 +158,13 @@ def test_find_truncates_at_limit(ws, guard):
     assert len(lines) == FIND_MAX_HITS + 1
     assert lines[-1] == f"[truncated at {FIND_MAX_HITS} hits]"
     assert all(line.startswith("m") for line in lines[:-1])
+
+
+def test_search_time_budget_returns_partial_with_note(tree, guard, monkeypatch):
+    from gwb.files import search
+
+    monkeypatch.setattr(search, "SEARCH_TIME_BUDGET_S", -1.0)
+    out_find = find_by_name(guard, str(tree), "*.py")
+    out_grep = grep_search(guard, str(tree), "foo", False, False)
+    assert "time budget" in out_find
+    assert "time budget" in out_grep

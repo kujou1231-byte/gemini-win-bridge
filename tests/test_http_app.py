@@ -105,7 +105,7 @@ async def test_instructions_carry_the_absolute_path_rule(client, ws):
 async def test_list_tools_twelve_sanitized_schemas(client):
     async with client() as (session, _, _):
         result = await session.list_tools()
-        assert len(result.tools) == 18
+        assert len(result.tools) == 35
         for tool in result.tools:
             schema = json.dumps(tool.input_schema)
             assert '"title"' not in schema
@@ -273,3 +273,99 @@ def test_make_context_stdio_disables_dangerous_commands(ws, tmp_path, monkeypatc
     assert ctx.dangerous_ok is False
     assert ctx.public_url == "https://x.example"
     assert ctx.web_base == "http://127.0.0.1:9000/web"
+
+
+async def test_unknown_mcp_session_id_auto_resumes_without_404(client):
+    async with client() as (_, hc, ctx):
+        sid = "deadbeef12345678"
+        res = await hc.post(
+            "/mcp",
+            headers={
+                "Mcp-Session-Id": sid,
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "server_info", "arguments": {}},
+            },
+        )
+        assert res.status_code == 200
+        assert "7676" in res.text
+        entry = ctx.audit.recent()[-1]
+        assert entry["session"] == sid
+
+        del_res = await hc.delete(
+            "/mcp",
+            headers={"Mcp-Session-Id": "never-seen-session-01"},
+        )
+        assert del_res.status_code == 200
+
+
+async def test_unauthenticated_chunked_delete_drains_body_on_401(ws, tmp_path, monkeypatch):
+    from gwb.auth.provider import BridgeProvider
+
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    cfg = _config(ws, connect="tailscale")
+    ctx = make_context(cfg)
+    provider = BridgeProvider(tmp_path / "clients.json", tmp_path / "tokens.dat")
+    app = build_http_app(
+        ctx,
+        cfg,
+        issuer_url="https://example.ts.net",
+        provider=provider,
+        hostnames=["example.ts.net"],
+    )
+
+    chunks = [
+        {"type": "http.request", "body": b"ignored-", "more_body": True},
+        {"type": "http.request", "body": b"tail", "more_body": False},
+    ]
+    received_idx = 0
+    sent_messages = []
+
+    async def fake_receive():
+        nonlocal received_idx
+        if received_idx < len(chunks):
+            msg = chunks[received_idx]
+            received_idx += 1
+            return msg
+        return {"type": "http.disconnect"}
+
+    async def fake_send(msg):
+        sent_messages.append(msg)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "DELETE",
+        "scheme": "https",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "headers": [(b"host", b"example.ts.net"), (b"mcp-session-id", b"old-sid")],
+        "server": ("example.ts.net", 443),
+    }
+
+    async with app.router.lifespan_context(app):
+        await app(scope, fake_receive, fake_send)
+
+    start_msg = next(m for m in sent_messages if m["type"] == "http.response.start")
+    assert start_msg["status"] == 401
+    assert received_idx == len(chunks)
+
+
+def test_pick_port_public_mode_does_not_drift(ws, port_base, monkeypatch):
+    monkeypatch.setattr("gwb.server.http_app.time.sleep", lambda _s: None)
+    cfg = _config(ws, connect="public", listen_port=port_base, public_base_url="https://example.test")
+    holder = socket.socket()
+    holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    holder.bind(("0.0.0.0", port_base))
+    holder.listen(1)
+    try:
+        with pytest.raises(ConfigError):
+            pick_port(cfg)
+    finally:
+        holder.close()

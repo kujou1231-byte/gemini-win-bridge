@@ -107,34 +107,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "write_file",
-        "description": (
-            "Write a file. Overwrite and Append are mutually exclusive; an "
-            "existing file is only replaced with Overwrite=true. "
-            "ArtifactMetadata is accepted for compatibility and ignored."
-        ),
+        "description": "Write or append a file (Overwrite=true replaces existing).",
         "input_schema": {
             "type": "object",
             "properties": {
-                "Path": {
-                    "type": "string",
-                    "description": "Absolute Windows path of the file.",
-                },
-                "Content": {
-                    "type": "string",
-                    "description": "Full text to write.",
-                },
-                "Overwrite": {
-                    "type": "boolean",
-                    "description": "Replace the file when it already exists.",
-                },
-                "Append": {
-                    "type": "boolean",
-                    "description": "Add to the end instead of replacing.",
-                },
-                "Confirm": {
-                    "type": "boolean",
-                    "description": "Retry after owner approval in review permission mode.",
-                },
+                "Path": {"type": "string"},
+                "Content": {"type": "string"},
+                "Overwrite": {"type": "boolean"},
+                "Append": {"type": "boolean"},
+                "Confirm": {"type": "boolean"},
                 "ArtifactMetadata": {"anyOf": [{"type": "object"}, {"type": "null"}]},
             },
             "required": ["Path", "Content"],
@@ -142,35 +123,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "edit_file",
-        "description": (
-            "Edit a file by replacing an exact occurrence of Target with "
-            "Replacement. When Target matches more than once, give more "
-            "context or set ReplaceAll=true. ArtifactMetadata is accepted "
-            "for compatibility and ignored."
-        ),
+        "description": "Replace exact Target text in a file with Replacement.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "Path": {
-                    "type": "string",
-                    "description": "Absolute Windows path of the file.",
-                },
-                "Target": {
-                    "type": "string",
-                    "description": "Exact text to find.",
-                },
-                "Replacement": {
-                    "type": "string",
-                    "description": "Text to put in place of Target.",
-                },
-                "ReplaceAll": {
-                    "type": "boolean",
-                    "description": "Replace every occurrence instead of exactly one.",
-                },
-                "Confirm": {
-                    "type": "boolean",
-                    "description": "Retry after owner approval in review permission mode.",
-                },
+                "Path": {"type": "string"},
+                "Target": {"type": "string"},
+                "Replacement": {"type": "string"},
+                "ReplaceAll": {"type": "boolean"},
+                "Confirm": {"type": "boolean"},
                 "ArtifactMetadata": {"anyOf": [{"type": "object"}, {"type": "null"}]},
             },
             "required": ["Path", "Target", "Replacement"],
@@ -245,42 +206,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "run_command",
-        "description": (
-            "Run a shell command in the configured shell. toolSummary is one "
-            "short sentence saying what the command is for and is required. "
-            "A non-daemon command is awaited up to WaitMsBeforeAsync "
-            f"milliseconds ({WAIT_MS_MIN}-{WAIT_MS_MAX}); when it is still "
-            "running after that, follow up with manage_task. Dangerous "
-            "commands are rejected until the owner approves them and the "
-            "exact same call is retried with Confirm=true."
-        ),
+        "description": f"Run a shell command (WaitMsBeforeAsync {WAIT_MS_MIN}-{WAIT_MS_MAX}ms; follow up with manage_task).",
         "input_schema": {
             "type": "object",
             "properties": {
-                "CommandLine": {
-                    "type": "string",
-                    "description": "Command line to run.",
-                },
-                "toolSummary": {
-                    "type": "string",
-                    "description": "One short sentence saying what this command is for.",
-                },
-                "WaitMsBeforeAsync": {
-                    "type": "integer",
-                    "description": (
-                        "Milliseconds to wait before the task becomes asynchronous."
-                    ),
-                },
-                "IsDaemon": {
-                    "type": "boolean",
-                    "description": "Run as a daemon that is never waited for.",
-                },
-                "Confirm": {
-                    "type": "boolean",
-                    "description": (
-                        "True when retrying a dangerous command after approval."
-                    ),
-                },
+                "CommandLine": {"type": "string"},
+                "toolSummary": {"type": "string", "description": "Short command summary."},
+                "WaitMsBeforeAsync": {"type": "integer"},
+                "IsDaemon": {"type": "boolean"},
+                "Confirm": {"type": "boolean"},
             },
             "required": ["CommandLine", "toolSummary"],
         },
@@ -314,17 +248,18 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "execute",
         "description": (
-            "Run an async Python snippet (Code Mode). Prefer this over multiple "
-            "sequential read/search calls when exploring a project or reading "
-            "several files: call 'await tools.<name>({...})' in a loop and "
-            "return a summary with a 'return' statement."
+            "Run a restricted async Code Mode orchestration snippet. Pre-injected globals: "
+            "tools, json (loads/dumps), print. FORBIDDEN syntax: import/from, def/class/lambda, "
+            "with, and attribute/subscript assignment (d[k]=v). Call 'await tools.<name>({...})' "
+            "and finish with 'return ...'. For full Python scripts using imports, use autopilot_run "
+            "(write_file + run_command) or run_command instead."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "code": {
                     "type": "string",
-                    "description": "Python snippet to run.",
+                    "description": "Restricted Code Mode snippet (no import, no def/class/lambda/with, no d[k]=v; use tools/json/print only).",
                 },
                 "yield_time_ms": {
                     "type": "integer",
@@ -405,35 +340,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "project_summary",
-        "description": (
-            "Return a compact directory tree (up to MaxDepth), git status, and "
-            "workspace memory summary (when IncludeMemory=true) in a single call. "
-            "If the user says 'continue' and progress is unclear, call memory_read "
-            "first and then project_summary before editing files."
-        ),
+        "description": "Return directory tree (up to MaxDepth), git status, and workspace memory summary.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "Path": {
-                    "type": "string",
-                    "description": "Absolute Windows path of the project root directory.",
-                },
-                "MaxDepth": {
-                    "type": "integer",
-                    "description": "Directory traversal depth (1-4, default 2).",
-                },
-                "MaxEntries": {
-                    "type": "integer",
-                    "description": "Maximum entries to return (10-500, default 200).",
-                },
-                "IncludeOutline": {
-                    "type": "boolean",
-                    "description": "Include symbol outline for top-level source files (default false).",
-                },
-                "IncludeMemory": {
-                    "type": "boolean",
-                    "description": "Include workspace memory last_updated and next_step summary (default true).",
-                },
+                "Path": {"type": "string"},
+                "MaxDepth": {"type": "integer"},
+                "MaxEntries": {"type": "integer"},
+                "IncludeOutline": {"type": "boolean"},
+                "IncludeMemory": {"type": "boolean"},
             },
             "required": ["Path"],
         },
@@ -459,102 +374,518 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "apply_patch",
-        "description": (
-            "Atomically apply contextual patches across one or more files. "
-            "Matches exact text first, then ignores trailing whitespace; "
-            "aborts the entire batch if any anchor is missing or ambiguous."
-        ),
+        "description": "Atomically apply contextual patches across one or more files.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "Patches": {
                     "type": "array",
-                    "description": "List of patch hunks to apply atomically.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "Path": {
-                                "type": "string",
-                                "description": "Absolute Windows path of the file.",
-                            },
-                            "Target": {
-                                "type": "string",
-                                "description": "Exact lines to replace.",
-                            },
-                            "Replacement": {
-                                "type": "string",
-                                "description": "Replacement lines.",
-                            },
-                            "ContextBefore": {
-                                "type": "string",
-                                "description": "Optional anchor lines immediately before Target (up to 3 lines).",
-                            },
-                            "ContextAfter": {
-                                "type": "string",
-                                "description": "Optional anchor lines immediately after Target (up to 3 lines).",
-                            },
+                            "Path": {"type": "string"},
+                            "Target": {"type": "string"},
+                            "Replacement": {"type": "string"},
+                            "ContextBefore": {"type": "string"},
+                            "ContextAfter": {"type": "string"},
                         },
                         "required": ["Path", "Target", "Replacement"],
                     },
                 },
-                "Confirm": {
-                    "type": "boolean",
-                    "description": "Retry with true after owner approval in review mode.",
-                },
+                "Confirm": {"type": "boolean"},
             },
             "required": ["Patches"],
         },
     },
     {
         "name": "memory_read",
-        "description": (
-            "Read the persistent progress memory (目标, 已定决策, 已改文件, 下一步, 未决问题) "
-            "for a workspace. Always call memory_read first before starting work in a workspace "
-            "or when continuing an earlier task; if non-empty, rely on its goals, decisions, "
-            "and next step without re-asking the user."
-        ),
+        "description": "Read workspace progress memory or cross-project search (Query, SearchScope).",
         "input_schema": {
             "type": "object",
             "properties": {
-                "Workspace": {
-                    "type": "string",
-                    "description": "Optional workspace root path (defaults to current/active workspace).",
-                },
+                "Workspace": {"type": "string"},
+                "Query": {"type": "string"},
+                "SearchScope": {"type": "string", "description": "all|memory|audit|sessions|swarms"},
+                "Limit": {"type": "integer"},
             },
             "required": [],
         },
     },
     {
         "name": "memory_update",
+        "description": "Replace one fixed section (目标, 已定决策, 已改文件, 下一步, 未决问题) of workspace memory.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Workspace": {"type": "string"},
+                "Section": {"type": "string"},
+                "Content": {"type": "string"},
+                "ChangedFiles": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["Section", "Content"],
+        },
+    },
+    {
+        "name": "desktop_snapshot",
         "description": (
-            "Atomically replace one fixed section ('目标', '已定决策', '已改文件', '下一步', '未决问题') "
-            "of the workspace's persistent progress memory (32 KB max, no credentials/secrets). "
-            "Call memory_update after meaningful decisions, file edits, or conclusions, and before "
-            "ending a turn ensure '下一步' states the concrete next action. If memory conflicts with "
-            "actual files, trust the files and fix memory with memory_update."
+            "Capture a compressed JPEG screenshot of the Windows desktop plus the list of visible "
+            "windows with titles and screen bounds. Coordinates returned match desktop_act."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "Workspace": {
-                    "type": "string",
-                    "description": "Optional workspace root path (defaults to current/active workspace).",
+                "MaxWidth": {
+                    "type": "integer",
+                    "description": "Max resized screenshot width in pixels (320-1920, default 1280).",
                 },
-                "Section": {
-                    "type": "string",
-                    "description": "Fixed section title: 目标, 已定决策, 已改文件, 下一步, or 未决问题.",
+                "Quality": {
+                    "type": "integer",
+                    "description": "JPEG quality (30-95, default 75).",
                 },
-                "Content": {
-                    "type": "string",
-                    "description": "New Markdown body replacing that section.",
-                },
-                "ChangedFiles": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of file change notes to append to 已改文件.",
+                "IncludeWindows": {
+                    "type": "boolean",
+                    "description": "Whether to include visible top-level window titles and rectangles (default true).",
                 },
             },
-            "required": ["Section", "Content"],
+            "required": [],
+        },
+    },
+    {
+        "name": "desktop_act",
+        "description": "Batch or run Windows desktop actions (click, double_click, right_click, move, scroll, type, shortcut, switch_window, wait).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "click|double_click|right_click|move|scroll|type|shortcut|switch_window|wait"},
+                "X": {"type": "integer"},
+                "Y": {"type": "integer"},
+                "Text": {"type": "string"},
+                "Keys": {"type": "string", "description": "e.g. ctrl+c, alt+tab"},
+                "WindowTitle": {"type": "string"},
+                "Delta": {"type": "integer"},
+                "Clear": {"type": "boolean"},
+                "PressEnter": {"type": "boolean"},
+                "WaitMs": {"type": "integer"},
+                "CaptureAfter": {"type": "boolean"},
+                "Steps": {
+                    "type": "array",
+                    "description": "Up to 30 desktop steps.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "Action": {"type": "string"},
+                            "X": {"type": "integer"},
+                            "Y": {"type": "integer"},
+                            "Text": {"type": "string"},
+                            "Keys": {"type": "string"},
+                            "WindowTitle": {"type": "string"},
+                            "Delta": {"type": "integer"},
+                            "Clear": {"type": "boolean"},
+                            "PressEnter": {"type": "boolean"},
+                            "WaitMs": {"type": "integer"},
+                        },
+                    },
+                },
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "browser_inspect",
+        "description": "Inspect isolated Edge CDP browser tabs, interactive elements, Console/Network/Storage, and screenshot.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "CdpUrl": {"type": "string"},
+                "TabIndex": {"type": "integer"},
+                "Url": {"type": "string"},
+                "Screenshot": {"type": "boolean"},
+                "LaunchEdge": {"type": "boolean"},
+                "IncludeConsole": {"type": "boolean"},
+                "IncludeNetwork": {"type": "boolean"},
+                "IncludeStorage": {"type": "boolean"},
+                "ListenMs": {"type": "integer"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "browser_act",
+        "description": "Automate isolated Edge CDP browser (goto, new_tab, click, fill, upload_file, press, wait, read_text). Stops on CAPTCHA.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "CdpUrl": {"type": "string"},
+                "TabIndex": {"type": "integer"},
+                "LaunchEdge": {"type": "boolean"},
+                "CaptureAfter": {"type": "boolean"},
+                "Action": {"type": "string", "description": "goto|new_tab|click|fill|upload_file|press|wait|read_text"},
+                "Url": {"type": "string"},
+                "Selector": {"type": "string"},
+                "Text": {"type": "string"},
+                "Placeholder": {"type": "string"},
+                "Label": {"type": "string"},
+                "FilePaths": {"type": "array", "items": {"type": "string"}},
+                "Keys": {"type": "string"},
+                "X": {"type": "integer"},
+                "Y": {"type": "integer"},
+                "Clear": {"type": "boolean"},
+                "PressEnter": {"type": "boolean"},
+                "WaitMs": {"type": "integer"},
+                "Steps": {
+                    "type": "array",
+                    "description": "Up to 25 browser steps.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "Action": {"type": "string"},
+                            "Url": {"type": "string"},
+                            "Selector": {"type": "string"},
+                            "Text": {"type": "string"},
+                            "Placeholder": {"type": "string"},
+                            "Label": {"type": "string"},
+                            "FilePaths": {"type": "array", "items": {"type": "string"}},
+                            "Keys": {"type": "string"},
+                            "X": {"type": "integer"},
+                            "Y": {"type": "integer"},
+                            "Clear": {"type": "boolean"},
+                            "PressEnter": {"type": "boolean"},
+                            "WaitMs": {"type": "integer"},
+                        },
+                    },
+                },
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "schedule_task",
+        "description": "Manage Windows Scheduled Tasks (gwb-job-*) including create_wake_gemini.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "list|create|create_wake_gemini|run|delete"},
+                "Name": {"type": "string"},
+                "Command": {"type": "string"},
+                "Schedule": {"type": "string", "description": "ONCE|DAILY|HOURLY|MINUTE|ONLOGON"},
+                "StartTime": {"type": "string", "description": "HH:mm"},
+                "Modifier": {"type": "integer"},
+                "Prompt": {"type": "string"},
+                "ContextCommand": {"type": "string"},
+                "Files": {"type": "array", "items": {"type": "string"}},
+                "ReportDir": {"type": "string"},
+                "CdpUrl": {"type": "string"},
+                "LaunchEdge": {"type": "boolean"},
+            },
+            "required": ["Action"],
+        },
+    },
+    {
+        "name": "rules_skills",
+        "description": (
+            "List or read user rules and skills under whitelisted .gemini/.agents directories (read-only)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "One of: list, read (default list)."},
+                "Kind": {"type": "string", "description": "Required for Action=read: rule or skill."},
+                "Name": {"type": "string", "description": "Rule or skill name (matches ^[A-Za-z0-9._-]+$)."},
+            },
+            "required": ["Action"],
+        },
+    },
+    {
+        "name": "mcp_bridge",
+        "description": (
+            "Discover and invoke other local MCP servers configured in mcp_config.json / mcp_servers.json."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "One of: list_servers, list_tools, call_tool."},
+                "Server": {"type": "string", "description": "Target MCP server name."},
+                "Tool": {"type": "string", "description": "Target tool name (for call_tool)."},
+                "Arguments": {"type": "string", "description": "JSON object string of arguments for call_tool."},
+                "TimeoutSec": {"type": "integer", "description": "Timeout in seconds (5-90, default 30)."},
+            },
+            "required": ["Action"],
+        },
+    },
+    {
+        "name": "web_fetch",
+        "description": "Fetch an HTTP/HTTPS web page, JSON API, or local URL.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Url": {"type": "string"},
+                "Method": {"type": "string"},
+                "Body": {"type": "string"},
+                "BypassProxy": {"type": "boolean"},
+                "SaveTo": {"type": "string"},
+                "MaxChars": {"type": "integer"},
+                "TimeoutSec": {"type": "integer"},
+            },
+            "required": ["Url"],
+        },
+    },
+    {
+        "name": "notify_user",
+        "description": (
+            "Send a proactive Windows Toast notification and/or webhook alert (configured in notify.json)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Title": {"type": "string", "description": "Notification title."},
+                "Body": {"type": "string", "description": "Notification message body."},
+                "Channel": {"type": "string", "description": "toast, webhook, or all (default toast)."},
+                "Url": {"type": "string", "description": "Optional URL opened when Toast is clicked."},
+            },
+            "required": ["Title", "Body"],
+        },
+    },
+    {
+        "name": "gemini_web_agents",
+        "description": "Orchestrate Gemini Web Agent chats over Edge CDP (inspect, run_parallel, followup, switch, list_sessions, cleanup, tag_main, auto_continue).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "inspect|run_parallel|followup|switch|list_sessions|cleanup|tag_main|auto_continue"},
+                "ParentSession": {"type": "string"},
+                "Tasks": {
+                    "type": "array",
+                    "description": "Up to 4 tasks.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "Role": {"type": "string"},
+                            "Prompt": {"type": "string"},
+                            "Files": {"type": "array", "items": {"type": "string"}},
+                            "UseMcp": {"type": "boolean"},
+                        },
+                        "required": ["Prompt"],
+                    },
+                },
+                "ChatId": {"type": "string"},
+                "Url": {"type": "string"},
+                "NewChat": {"type": "boolean"},
+                "TabIndex": {"type": "integer"},
+                "Prompt": {"type": "string"},
+                "Files": {"type": "array", "items": {"type": "string"}},
+                "TimeoutSec": {"type": "integer"},
+                "CloseAfter": {"type": "boolean"},
+                "CleanupExtraTabs": {"type": "boolean"},
+                "AutoRename": {"type": "boolean"},
+                "DeleteAfter": {"type": "boolean"},
+                "CloseExtraTabs": {"type": "boolean"},
+                "DeleteChats": {"type": "boolean"},
+                "OnlyRegistered": {"type": "boolean"},
+                "MatchSuffix": {"type": "string"},
+                "ChatIds": {"type": "array", "items": {"type": "string"}},
+                "EnableMcp": {"type": "boolean"},
+                "DelaySec": {"type": "integer"},
+                "CdpUrl": {"type": "string"},
+                "LaunchEdge": {"type": "boolean"},
+            },
+            "required": ["Action"],
+        },
+    },
+    {
+        "name": "git_worktree",
+        "description": "Manage isolated Git worktrees under <RepoPath>/.gwb-worktrees/<Name>.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "create|list|diff|merge|discard"},
+                "RepoPath": {"type": "string"},
+                "Name": {"type": "string"},
+                "BaseRef": {"type": "string"},
+                "AutoCommit": {"type": "boolean"},
+                "CommitMessage": {"type": "string"},
+            },
+            "required": ["Action", "RepoPath"],
+        },
+    },
+    {
+        "name": "autopilot_run",
+        "description": "Execute up to 200 local steps unattended (supports {{prev}}).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "run|status|cancel"},
+                "Steps": {
+                    "type": "array",
+                    "description": "Up to 200 steps.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "Tool": {"type": "string"},
+                            "Args": {"type": "string"},
+                            "Label": {"type": "string"},
+                            "Retries": {"type": "integer"},
+                            "ContinueOnError": {"type": "boolean"},
+                        },
+                        "required": ["Tool"],
+                    },
+                },
+                "Workdir": {"type": "string"},
+                "StopOnError": {"type": "boolean"},
+                "Background": {"type": "boolean"},
+                "NotifyOnDone": {"type": "boolean"},
+                "RunId": {"type": "string"},
+            },
+            "required": ["Action"],
+        },
+    },
+    {
+        "name": "dual_pipeline",
+        "description": "Web-only plan/execute/review pipeline in isolated git_worktree.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "start|status|review|merge|discard|cancel"},
+                "RepoPath": {"type": "string"},
+                "TaskName": {"type": "string"},
+                "Goal": {"type": "string"},
+                "ExecutorMode": {"type": "string"},
+                "InitialSteps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "Tool": {"type": "string"},
+                            "Args": {"type": "string"},
+                            "Label": {"type": "string"},
+                            "Retries": {"type": "integer"},
+                            "ContinueOnError": {"type": "boolean"},
+                        },
+                        "required": ["Tool"],
+                    },
+                },
+                "VerifyCommand": {"type": "string"},
+                "MaxRounds": {"type": "integer"},
+                "MinIntervalSec": {"type": "integer"},
+                "ReviewWithNewTab": {"type": "boolean"},
+                "Background": {"type": "boolean"},
+                "PipelineId": {"type": "string"},
+                "CommitMessage": {"type": "string"},
+                "CdpUrl": {"type": "string"},
+                "LaunchEdge": {"type": "boolean"},
+            },
+            "required": ["Action"],
+        },
+    },
+    {
+        "name": "goal_loop",
+        "description": "Condition-driven background goal loop with auto session refresh (CooldownSec>=40, default 90).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "start|status|pause|resume|stop"},
+                "Name": {"type": "string"},
+                "Goal": {"type": "string"},
+                "Workdir": {"type": "string"},
+                "CheckCommand": {"type": "string"},
+                "SuccessPattern": {"type": "string"},
+                "TargetChatId": {"type": "string"},
+                "ContinuePrompt": {"type": "string"},
+                "CooldownSec": {"type": "integer"},
+                "MaxRounds": {"type": "integer"},
+                "RefreshEveryRounds": {"type": "integer"},
+                "StagnationLimit": {"type": "integer"},
+                "DeleteOldOnRefresh": {"type": "boolean"},
+                "NotifyOnDone": {"type": "boolean"},
+                "Background": {"type": "boolean"},
+                "GoalId": {"type": "string"},
+                "EnableMcp": {"type": "boolean"},
+                "CdpUrl": {"type": "string"},
+                "LaunchEdge": {"type": "boolean"},
+            },
+            "required": ["Action"],
+        },
+    },
+    {
+        "name": "task_watcher",
+        "description": "Zero-token background watcher pushing callbacks to MainChatId.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "watch|status|cancel"},
+                "Name": {"type": "string"},
+                "TargetType": {"type": "string", "description": "autopilot|dual_pipeline|goal_loop|swarm|command_task|command_condition|file_watch|port_down"},
+                "TargetId": {"type": "string"},
+                "CallbackMode": {"type": "string", "description": "push_main_chat|subchat_then_main|wake_new_chat|toast_only"},
+                "MainChatId": {"type": "string"},
+                "NextInstruction": {"type": "string"},
+                "CheckCommand": {"type": "string"},
+                "Workdir": {"type": "string"},
+                "WatchPath": {"type": "string"},
+                "HealthUrl": {"type": "string"},
+                "Host": {"type": "string"},
+                "Port": {"type": "integer"},
+                "FailThreshold": {"type": "integer"},
+                "PollIntervalSec": {"type": "integer"},
+                "TimeoutSec": {"type": "integer"},
+                "Background": {"type": "boolean"},
+                "WatcherId": {"type": "string"},
+                "CdpUrl": {"type": "string"},
+                "LaunchEdge": {"type": "boolean"},
+            },
+            "required": ["Action"],
+        },
+    },
+    {
+        "name": "swarm_board",
+        "description": "Local shared-board multi-agent workspace (.gwb-swarm/<SwarmId>/) for 2-4 Gemini Web sub-agents.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "create|post|step|run|read|status|stop|cleanup"},
+                "SwarmId": {"type": "string"},
+                "Goal": {"type": "string"},
+                "WorkDir": {"type": "string"},
+                "Members": {
+                    "type": "array",
+                    "description": "2-4 members.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "Name": {"type": "string"},
+                            "Role": {"type": "string"},
+                            "UseMcp": {"type": "boolean"},
+                        },
+                        "required": ["Name"],
+                    },
+                },
+                "Sender": {"type": "string"},
+                "Message": {"type": "string"},
+                "MinIntervalSec": {"type": "integer"},
+                "MaxTurns": {"type": "integer"},
+                "MainChatId": {"type": "string"},
+                "EnableMcp": {"type": "boolean"},
+                "Background": {"type": "boolean"},
+                "Limit": {"type": "integer"},
+                "CloseExtraTabs": {"type": "boolean"},
+                "DeleteChats": {"type": "boolean"},
+                "CdpUrl": {"type": "string"},
+                "LaunchEdge": {"type": "boolean"},
+            },
+            "required": ["Action"],
+        },
+    },
+    {
+        "name": "workspace_checkpoint",
+        "description": "Create, list, diff, restore, or delete ZIP snapshots for any directory.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "Action": {"type": "string", "description": "create|list|diff|restore|delete"},
+                "Path": {"type": "string"},
+                "Name": {"type": "string"},
+                "MaxFileMB": {"type": "integer"},
+            },
+            "required": ["Action", "Path"],
         },
     },
 ]
@@ -583,6 +914,14 @@ INSTRUCTIONS: dict[str, str] = {
         "and correct the memory with memory_update rather than editing files from stale memory.\n"
         "\n"
         "How to work:\n"
+        "- Web Gemini caps tool round-trips per turn: whenever a task needs >2 read/search/edit/command "
+        "steps, batch them into 1 execute call (up to 500 tool calls; only tools/json/print are injected, "
+        "no import/def) or 1 autopilot_run call (up to 200 steps; use autopilot_run to chain write_file + "
+        "run_command when writing and running scripts that use import). Near the turn limit, you can also "
+        "call gemini_web_agents(Action='auto_continue') to schedule an automatic follow-up (after tool calls stop "
+        "gwb also auto-schedules a debounced continue if the reply looks unfinished; it works for chats opened in "
+        "any client, the user does not need to open the chat in the 9222 Edge). If cut off, state progress and stop; "
+        "do not tell the user to type 继续.\n"
         "- Prefer execute (Code Mode) whenever exploring a codebase or reading/"
         "editing multiple files: batch list_dir, find_by_name, grep_search and "
         "read_file inside one snippet to save round-trips.\n"
@@ -593,6 +932,17 @@ INSTRUCTIONS: dict[str, str] = {
         "grep_search) to verify relevant files before advancing options.\n"
         "- Run tests, builds and git through run_command; its toolSummary "
         "argument is one short sentence saying what the command is for.\n"
+        "- For desktop or isolated Edge browser automation, use desktop_snapshot/desktop_act "
+        "and browser_inspect/browser_act (default CDP http://127.0.0.1:9222); batch multiple "
+        "actions via Steps to reduce confirmation prompts, and use schedule_task for gwb-job-* tasks.\n"
+        "Additional capabilities: rules_skills (read user rules/skills), mcp_bridge (call local MCP "
+        "servers), web_fetch (HTTP/loopback fetch), notify_user (Windows Toast / webhook), "
+        "gemini_web_agents (up to 4 parallel Gemini Web agents; pass ParentSession to tag child titles, auto-closes extra tabs, supports single-tab ChatId switch/followup and history cleanup), git_worktree (isolated gwb/* branches), "
+        "autopilot_run (single-confirmation up to 200-step local batch execution), dual_pipeline "
+        "(zero-API-key web plan/execute/review loop), goal_loop (condition-driven auto-refreshing loop), "
+        "task_watcher (zero-token event/task watcher pushing callbacks to MainChatId), swarm_board (shared local board "
+        "for @mention collaboration), and workspace_checkpoint (directory snapshots/rollback). Keep browser automation "
+        "low-frequency, never fill passwords, and stop immediately on CAPTCHAs.\n"
         "\n"
         "Waiting rules for non-daemon commands:\n"
         f"- run_command waits WaitMsBeforeAsync milliseconds "
@@ -628,6 +978,13 @@ INSTRUCTIONS: dict[str, str] = {
         "4. 记忆与当前文件内容冲突时,以文件内容为准,并在 memory_update 中修正记忆,不要按过期记忆改文件。\n"
         "\n"
         "工作方式：\n"
+        "- 网页端 Gemini 对单轮工具调用次数有硬上限：凡需 >2 步读/搜/改/命令，必须合并为 1 次 execute"
+        "（单次最多 500 次 await tools.<name>({{...}})，仅预注入 tools/json/print，禁用 import/def）"
+        "或 1 次 autopilot_run（单次最多 200 步；写并运行含 import 的脚本时用 autopilot_run 串联 write_file + run_command）；"
+        "临近上限时可调 gemini_web_agents(Action='auto_continue') 预约自动续跑（每轮停止后本地也会自动防抖检测并续跑；"
+        "对话开在软件或任意浏览器都能续，用户不需要在 9222 Edge 里打开对话）。被截断时写清进度后直接停下，不要让用户回复“继续”。\n"
+        "- 隐私与防误拦：严禁把 Cookie、私钥、Token、整页 HTML 或大段 PDF/文档原文直接打印进对话；调试与解析一律在本地脚本完成清洗落盘，只向对话回传脱敏后的字段名、状态码、统计结果和文件路径。\n"
+        "- 不要从盘符根目录（如 D:\\）开始 find_by_name/grep_search：先 list_dir 定位到项目目录再搜；单次搜索最多 20 秒，超时只返回部分结果。\n"
         "- 探索项目或读取/修改多个文件时，优先用一次 execute（Code Mode）在脚本内"
         "批量调用 tools.list_dir、tools.find_by_name、tools.grep_search、"
         "tools.read_file 并汇总返回，避免多次往返触发单轮调用上限。\n"
@@ -636,6 +993,17 @@ INSTRUCTIONS: dict[str, str] = {
         "核对实际文件后再给出或推进下一项建议。\n"
         "- 测试、构建与 git 一律通过 run_command 执行；toolSummary 参数用"
         "一句话说明该命令的用途。\n"
+        "- 需要操作桌面或隔离 Edge 浏览器（如 Google Flow 传图）时，用 desktop_snapshot/desktop_act "
+        "与 browser_inspect/browser_act（默认 CDP http://127.0.0.1:9222），优先通过 Steps 数组批量执行"
+        "以减少弹窗确认；定时任务用 schedule_task（仅限 gwb-job-* 命名空间）。\n"
+        "- 扩展能力：rules_skills（读取本地规则与技能）、mcp_bridge（桥接本地其他 MCP）、"
+        "web_fetch（抓取网页/内网接口）、notify_user（桌面 Toast/Webhook 推送）、"
+        "gemini_web_agents（在隔离 Edge 中调度网页子 Agent，传 ParentSession 自动给子会话加母会话后缀、默认关闭多余标签、支持单标签页 ChatId 切换续聊与历史清理）、"
+        "git_worktree（独立分支隔离工作区）、autopilot_run（单次确认最多 200 步免弹窗全自动执行）、"
+        "dual_pipeline（零 API Key 纯网页双模型规划-执行-审查接力）、schedule_task(create_wake_gemini)（定时主动唤醒新对话）、"
+        "goal_loop（条件驱动长循环与自动换新会话）、task_watcher（零 Token 后台/文件/端口监听并主动回推 MainChatId）、"
+        "swarm_board（本地共享公屏多子 Agent 自由互 @ 协同）、workspace_checkpoint（非 Git 目录一键快照与回滚）。"
+        "浏览器协作须保持低频交互，绝不自动填密码，遇验证码立即停下。\n"
         "\n"
         "非守护命令的等待规则：\n"
         f"- run_command 等待 WaitMsBeforeAsync 毫秒（{WAIT_MS_MIN}-"
@@ -672,6 +1040,88 @@ _TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "project_summary": _READ_ONLY,
     "code_outline": _READ_ONLY,
     "memory_read": _READ_ONLY,
+    "desktop_snapshot": _READ_ONLY,
+    "browser_inspect": _READ_ONLY,
+    "rules_skills": _READ_ONLY,
+    "web_fetch": _READ_ONLY,
+    "mcp_bridge": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    "notify_user": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    "gemini_web_agents": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    "git_worktree": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+    "autopilot_run": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    "dual_pipeline": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    "goal_loop": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    "task_watcher": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    "swarm_board": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    "workspace_checkpoint": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+    "desktop_act": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+    "browser_act": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    "schedule_task": ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
     "memory_update": ToolAnnotations(
         read_only_hint=False,
         destructive_hint=False,
@@ -764,7 +1214,28 @@ def instructions_for(ctx: AppContext) -> str:
     model sees the actual paths rather than a placeholder.
     """
     roots = "\n".join(f"- {root}" for root in ctx.config.workspace)
-    return INSTRUCTIONS[ctx.lang].format(workspace=roots)
+    text = INSTRUCTIONS[ctx.lang].format(workspace=roots)
+    if not ctx.config.unrestricted_paths:
+        return text
+    if ctx.lang == "zh":
+        text = text.replace(
+            "工作区根（你的所有读写都必须位于这些路径之内）：",
+            "路径权限模式：非限制全盘模式（可读写本机任意有权限路径；以下工作区仅作参考目录）：",
+        )
+        text = text.replace(
+            "路径必须是绝对 Windows 路径；批量操作用 execute。",
+            "支持绝对 Windows 路径、相对路径及 ~（家目录）；批量操作用 execute。",
+        )
+    else:
+        text = text.replace(
+            "Workspace roots (every path you read or write stays inside them):",
+            "Path access mode: unrestricted (you can read/write any accessible path on this machine; listed roots are reference directories):",
+        )
+        text = text.replace(
+            "Paths must be absolute Windows paths; use execute for batched operations.",
+            "Absolute Windows paths, relative paths, and ~ are all supported; use execute for batched operations.",
+        )
+    return text
 
 
 def session_id_of(request: Any) -> str | None:

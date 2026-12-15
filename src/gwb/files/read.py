@@ -12,8 +12,12 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
+import shutil
 import stat as stat_m
+import subprocess
+import tempfile
 
 from gwb.constants import (
     BINARY_SNIFF_BYTES,
@@ -33,6 +37,9 @@ _JPEG = b"\xff\xd8\xff"
 _GIF = (b"GIF87a", b"GIF89a")
 #: UTF-8 byte-order mark, stripped from the first line.
 _BOM = b"\xef\xbb\xbf"
+_VIDEO_EXTS = frozenset({".mp4", ".mov", ".mkv", ".webm", ".avi"})
+_AUDIO_EXTS = frozenset({".mp3", ".wav", ".m4a", ".ogg", ".flac"})
+_MEDIA_MAX_BYTES = 500 * 1024 * 1024
 
 #: Chunk size used while counting the lines before ``byte_offset``.
 _PREFIX_CHUNK = 1 << 20
@@ -93,12 +100,16 @@ def read_file(
         raise PathError("path is a directory")
     if not stat_m.S_ISREG(st.st_mode):
         raise PathError("path is not a regular file")
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _VIDEO_EXTS or ext in _AUDIO_EXTS:
+        if st.st_size > _MEDIA_MAX_BYTES:
+            raise PathError(f"media file of {st.st_size} bytes exceeds {_MEDIA_MAX_BYTES} bytes")
+        return _media_blocks(path, ext, st.st_size)
     if st.st_size > READ_FILE_MAX_BYTES:
         raise PathError(
             f"file of {st.st_size} bytes exceeds the read limit "
             f"of {READ_FILE_MAX_BYTES} bytes"
         )
-    ext = os.path.splitext(path)[1].lower()
     if ext in EXTRACTABLE_EXTS:
         fmt, extracted = extract_document_text(path)
         payload = f"[{fmt} extracted text]\n{extracted}".encode("utf-8")
@@ -244,3 +255,109 @@ def _lines_before(f, byte_offset: int) -> int:
 def _io_error(verb: str, path: str, e: OSError) -> str:
     """Human-readable message wrapping an ``OSError``."""
     return f"cannot {verb} {path}: {e.strerror or e}"
+
+
+def _probe_media(path: str) -> dict:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return {}
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return json.loads(proc.stdout)
+    except Exception:
+        pass
+    return {}
+
+
+def _media_blocks(path: str, ext: str, size: int) -> list[dict]:
+    kind = "video" if ext in _VIDEO_EXTS else "audio"
+    ffmpeg = shutil.which("ffmpeg")
+    probe = _probe_media(path)
+    fmt = probe.get("format") or {}
+    duration_s = 0.0
+    try:
+        duration_s = float(fmt.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        duration_s = 0.0
+
+    meta_lines = [
+        f"[{kind} file: {os.path.basename(path)} ({size} bytes)]",
+        f"Duration: {duration_s:.2f}s" if duration_s > 0 else "Duration: unknown",
+    ]
+    for st in probe.get("streams") or []:
+        stype = st.get("codec_type")
+        if stype == "video":
+            meta_lines.append(
+                f"Video stream: {st.get('codec_name')} {st.get('width')}x{st.get('height')}"
+            )
+        elif stype == "audio":
+            meta_lines.append(
+                f"Audio stream: {st.get('codec_name')} {st.get('sample_rate')}Hz ch={st.get('channels')}"
+            )
+
+    if kind == "audio" or not ffmpeg:
+        if kind == "video" and not ffmpeg:
+            meta_lines.append("Note: ffmpeg not found on PATH; frame thumbnails skipped.")
+        return [{"type": "text", "text": "\n".join(meta_lines)}]
+
+    blocks: list[dict] = []
+    frames_count = 4 if duration_s >= 2.0 else 1
+    timestamps = (
+        [duration_s * r for r in (0.1, 0.35, 0.65, 0.9)]
+        if frames_count == 4
+        else [max(0.0, duration_s * 0.2)]
+    )
+    with tempfile.TemporaryDirectory(prefix="gwb_frames_") as td:
+        for idx, ts in enumerate(timestamps, start=1):
+            out_img = os.path.join(td, f"frame_{idx}.jpg")
+            try:
+                proc = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-ss",
+                        f"{ts:.2f}",
+                        "-i",
+                        path,
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale='min(960,iw)':-1",
+                        "-q:v",
+                        "4",
+                        out_img,
+                    ],
+                    capture_output=True,
+                    timeout=15,
+                )
+                if proc.returncode == 0 and os.path.isfile(out_img):
+                    raw = open(out_img, "rb").read()
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "data": base64.b64encode(raw).decode("ascii"),
+                            "mimeType": "image/jpeg",
+                        }
+                    )
+            except Exception:
+                continue
+
+    meta_lines.append(f"Extracted frames: {len(blocks)}")
+    return [{"type": "text", "text": "\n".join(meta_lines)}, *blocks]

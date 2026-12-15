@@ -1,0 +1,641 @@
+"""Isolated Edge CDP browser inspection and automation tools (Playwright)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import urllib.request
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from PIL import Image
+from playwright.async_api import Page, async_playwright
+
+from gwb.config import config_dir
+from gwb.context import AppContext
+from gwb.tools.dispatcher import Handler, ToolError, opt_bool, opt_int, text
+
+DEFAULT_CDP_URL = "http://127.0.0.1:9222"
+
+
+def _default_profile_dir() -> str:
+    env_dir = os.environ.get("GWB_EDGE_PROFILE_DIR", "").strip()
+    if env_dir:
+        return env_dir
+    return str(config_dir() / "edge-profile")
+
+
+DEFAULT_PROFILE_DIR = _default_profile_dir()
+EDGE_EXE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+CDP_PAGE_LOCK = asyncio.Lock()
+
+_CAPTCHA_MARKERS = (
+    "recaptcha",
+    "hcaptcha",
+    "cf-turnstile",
+    "verify you are human",
+    "i'm not a robot",
+    "请完成安全验证",
+    "人机验证",
+    "google.com/sorry",
+    "/sorry/index",
+    "unusual traffic",
+    "异常流量",
+    "不是机器人",
+)
+
+_INTERACTIVE_JS = """() => {
+    const items = [];
+    const nodes = document.querySelectorAll('button, a, input, textarea, select, [contenteditable="true"], [role="button"], [role="textbox"]');
+    for (const el of nodes) {
+        if (items.length >= 80) break;
+        const rect = el.getBoundingClientRect();
+        const isFile = el.tagName === 'INPUT' && el.type === 'file';
+        if (!isFile && (rect.width === 0 || rect.height === 0)) continue;
+        const tag = el.tagName.toLowerCase();
+        const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.value || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
+        const type = el.getAttribute('type') || '';
+        const id = el.id ? '#' + el.id : '';
+        items.push(`${tag}${id}${type ? '[' + type + ']' : ''}: ${label || '(no text)'}`);
+    }
+    const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').trim().slice(0, 4000);
+    return { items, bodyText };
+}"""
+
+
+def _detect_captcha_text(title: str, url: str, body_text: str) -> str | None:
+    hay = f"{title}\n{url}\n{body_text[:2000]}".lower()
+    for marker in _CAPTCHA_MARKERS:
+        if marker in hay:
+            return marker
+    return None
+
+
+async def _page_jpeg_b64(page: Page, max_width: int = 1280, quality: int = 75) -> str:
+    raw = await page.screenshot(type="png")
+    img = Image.open(io.BytesIO(raw))
+    if img.width > max_width:
+        ratio = max_width / float(img.width)
+        img = img.resize((max_width, max(1, int(img.height * ratio))))
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+async def _check_captcha(page: Page) -> str | None:
+    try:
+        title = await page.title()
+        url = page.url
+        body_text = await page.evaluate(
+            "() => (document.body && document.body.innerText ? document.body.innerText.slice(0, 2000) : '')"
+        )
+    except Exception:
+        return None
+    return _detect_captcha_text(title, url, body_text or "")
+
+
+def _cdp_port(cdp_url: str) -> int:
+    parsed = urlparse(cdp_url)
+    return parsed.port or 9222
+
+
+_GEMINI_CHAT_URL_RE = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/[a-zA-Z0-9_-]{8,}", re.IGNORECASE)
+_GEMINI_BLANK_URL_RE = re.compile(r"^https?://gemini\.google\.com/(?:u/\d+/)?app/?(?:\?.*)?$", re.IGNORECASE)
+
+
+def _is_safe_zombie_page(target: dict[str, Any]) -> bool:
+    if target.get("type") != "page":
+        return False
+    title = str(target.get("title") or "").strip().lower()
+    url = str(target.get("url") or "").strip()
+    low_url = url.lower()
+    if _GEMINI_CHAT_URL_RE.search(url):
+        return False
+    return (
+        title == "about:blank"
+        or low_url.startswith(("about:blank", "edge://newtab"))
+        or bool(_GEMINI_BLANK_URL_RE.match(low_url))
+    )
+
+
+def _cdp_page_responsive(ws_url: str, timeout_s: float = 2.0) -> bool:
+    if not ws_url:
+        return False
+    u = urlparse(ws_url)
+    if not u.hostname or not u.port:
+        return False
+    try:
+        s = socket.create_connection((u.hostname, u.port), timeout=timeout_s)
+    except OSError:
+        return False
+    s.settimeout(timeout_s)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        path = u.path + (f"?{u.query}" if u.query else "")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {u.netloc}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        s.sendall(req.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                return False
+            buf += chunk
+        payload = json.dumps({"id": 1, "method": "Page.getFrameTree", "params": {}}).encode("utf-8")
+        mask = os.urandom(4)
+        hdr = bytearray([0x81])
+        n = len(payload)
+        if n < 126:
+            hdr.append(0x80 | n)
+        else:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack("!H", n))
+        hdr.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        s.sendall(bytes(hdr) + masked)
+        return bool(s.recv(4096))
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
+def _evict_hung_zombie_pages(cdp_url: str) -> list[str]:
+    base = cdp_url.rstrip("/")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"{base}/json/list", timeout=3) as resp:
+            tabs = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return []
+    if not isinstance(tabs, list):
+        return []
+    pages = [t for t in tabs if isinstance(t, dict) and t.get("type") == "page"]
+    if len(pages) <= 1:
+        return []
+    remaining = len(pages)
+    closed: list[str] = []
+    for t in pages:
+        if remaining <= 1:
+            break
+        if not _is_safe_zombie_page(t):
+            continue
+        tid = str(t.get("id") or "").strip()
+        ws_url = str(t.get("webSocketDebuggerUrl") or "").strip()
+        if not tid or _cdp_page_responsive(ws_url, timeout_s=2.0):
+            continue
+        try:
+            with opener.open(f"{base}/json/close/{tid}", timeout=3):
+                pass
+            closed.append(tid)
+            remaining -= 1
+        except Exception:
+            pass
+    return closed
+
+
+async def _connect_cdp(playwright: Any, cdp_url: str, launch_edge: bool):
+    try:
+        return await playwright.chromium.connect_over_cdp(cdp_url, timeout=15000)
+    except Exception as first_exc:
+        low_exc = str(first_exc).lower()
+        if "timeout" in low_exc or "ws connected" in low_exc:
+            evicted = await asyncio.to_thread(_evict_hung_zombie_pages, cdp_url)
+            if evicted:
+                await asyncio.sleep(0.5)
+                try:
+                    return await playwright.chromium.connect_over_cdp(cdp_url, timeout=15000)
+                except Exception as retry_exc:
+                    first_exc = retry_exc
+        if not launch_edge:
+            raise ToolError(
+                f"无法连接隔离 Edge ({cdp_url})：请先以 --remote-debugging-port=9222 启动隔离 Edge，"
+                "或传 LaunchEdge=true。详情: " + str(first_exc)
+            ) from first_exc
+    if not Path(EDGE_EXE).is_file():
+        raise ToolError(f"未找到 Edge 可执行文件: {EDGE_EXE}")
+    port = _cdp_port(cdp_url)
+    profile_dir = _default_profile_dir()
+    Path(profile_dir).mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(
+        [
+            EDGE_EXE,
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    last_exc: Exception | None = None
+    for _ in range(20):
+        await asyncio.sleep(0.5)
+        try:
+            return await playwright.chromium.connect_over_cdp(cdp_url)
+        except Exception as exc:
+            last_exc = exc
+    raise ToolError(f"已尝试启动隔离 Edge，但仍无法连接 {cdp_url}: {last_exc}")
+
+
+def _all_pages(browser: Any) -> list[Page]:
+    pages: list[Page] = []
+    for ctx in browser.contexts:
+        pages.extend(ctx.pages)
+    return pages
+
+
+def _pick_page(browser: Any, tab_index: int | None) -> tuple[list[Page], Page]:
+    pages = _all_pages(browser)
+    if not pages:
+        raise ToolError("Edge 中没有打开任何标签页")
+    if tab_index is None:
+        return pages, pages[-1]
+    if tab_index < 0 or tab_index >= len(pages):
+        raise ToolError(f"TabIndex {tab_index} 超出范围 (0..{len(pages) - 1})")
+    return pages, pages[tab_index]
+
+
+async def _inspect_page_blocks(pages: list[Page], page: Page, include_shot: bool) -> list[dict]:
+    tabs_desc = []
+    for idx, p in enumerate(pages):
+        try:
+            t_title = await p.title()
+        except Exception:
+            t_title = ""
+        mark = " *" if p is page else ""
+        tabs_desc.append(f"[{idx}]{mark} {t_title or '(untitled)'} — {p.url}")
+    data = await page.evaluate(_INTERACTIVE_JS)
+    items = data.get("items") or []
+    body_text = data.get("bodyText") or ""
+    lines = [
+        f"Tabs ({len(pages)}):",
+        *tabs_desc,
+        "",
+        f"Interactive elements ({len(items)}):",
+        *[f"- {item}" for item in items],
+        "",
+        "Visible text (truncated):",
+        body_text,
+    ]
+    blocks: list[dict] = [text("\n".join(lines))]
+    if include_shot:
+        b64 = await _page_jpeg_b64(page)
+        blocks.append({"type": "image", "data": b64, "mimeType": "image/jpeg"})
+    return blocks
+
+
+async def _find_target(page: Page, step: dict):
+    selector = step.get("Selector")
+    if isinstance(selector, str) and selector.strip():
+        return page.locator(selector.strip()).first
+    placeholder = step.get("Placeholder")
+    if isinstance(placeholder, str) and placeholder.strip():
+        return page.get_by_placeholder(placeholder.strip()).first
+    label = step.get("Label")
+    if isinstance(label, str) and label.strip():
+        return page.get_by_label(label.strip()).first
+    target_text = step.get("Text")
+    if isinstance(target_text, str) and target_text.strip():
+        return page.get_by_text(target_text.strip()).first
+    return None
+
+
+def _is_password_hint(step: dict) -> bool:
+    for key in ("Selector", "Placeholder", "Label"):
+        raw = step.get(key)
+        if isinstance(raw, str) and ("password" in raw.lower() or "密码" in raw):
+            return True
+    return False
+
+
+async def _run_browser_step(browser: Any, page: Page, step: dict) -> tuple[Page, str]:
+    action = str(step.get("Action") or "").strip().lower()
+    if not action:
+        raise ToolError("Action is required")
+
+    if action == "goto":
+        url = step.get("Url")
+        if not isinstance(url, str) or not url.strip():
+            raise ToolError("Url is required for goto")
+        await page.goto(url.strip(), wait_until="domcontentloaded", timeout=30000)
+        return page, f"navigated to {url.strip()}"
+
+    if action == "new_tab":
+        ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
+        new_page = await ctx.new_page()
+        url = step.get("Url")
+        if isinstance(url, str) and url.strip():
+            await new_page.goto(url.strip(), wait_until="domcontentloaded", timeout=30000)
+            return new_page, f"opened tab at {url.strip()}"
+        return new_page, "opened blank tab"
+
+    if action == "click":
+        x = opt_int(step, "X", None)
+        y = opt_int(step, "Y", None)
+        if x is not None and y is not None:
+            await page.mouse.click(x, y)
+            return page, f"clicked ({x}, {y})"
+        loc = await _find_target(page, step)
+        if loc is None:
+            raise ToolError("click requires Selector, Text, Placeholder, Label, or X/Y")
+        await loc.click(timeout=15000)
+        return page, "clicked element"
+
+    if action == "fill":
+        val = step.get("Text")
+        if not isinstance(val, str):
+            raise ToolError("Text is required for fill")
+        if _is_password_hint(step):
+            raise ToolError("出于账号安全，禁止自动填写密码框；请用户直接在 Edge 窗口中手动登录。")
+        loc = await _find_target(page, step)
+        if loc is None:
+            raise ToolError("fill requires Selector, Placeholder, Label, or Text")
+        try:
+            input_type = await loc.get_attribute("type", timeout=3000)
+        except Exception:
+            input_type = None
+        if isinstance(input_type, str) and input_type.strip().lower() == "password":
+            raise ToolError("出于账号安全，禁止自动填写密码框；请用户直接在 Edge 窗口中手动登录。")
+        await loc.click(timeout=15000)
+        if opt_bool(step, "Clear", True):
+            try:
+                await loc.fill("")
+            except Exception:
+                await page.keyboard.press("Control+a")
+                await page.keyboard.press("Backspace")
+        try:
+            await loc.fill(val, timeout=15000)
+        except Exception:
+            await page.keyboard.insert_text(val)
+        if opt_bool(step, "PressEnter", False):
+            await page.keyboard.press("Enter")
+        return page, f"filled {len(val)} chars"
+
+    if action == "upload_file":
+        paths = step.get("FilePaths")
+        if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
+            raise ToolError("FilePaths must be a non-empty list of file paths")
+        for raw_p in paths:
+            if not Path(raw_p).is_file():
+                raise ToolError(f"file does not exist: {raw_p}")
+        sel = step.get("Selector")
+        selector = sel.strip() if isinstance(sel, str) and sel.strip() else 'input[type="file"]'
+        loc = page.locator(selector).first
+        await loc.set_input_files(paths, timeout=15000)
+        return page, f"uploaded {len(paths)} file(s)"
+
+    if action == "press":
+        keys = step.get("Keys")
+        if not isinstance(keys, str) or not keys.strip():
+            raise ToolError("Keys is required for press")
+        await page.keyboard.press(keys.strip())
+        return page, f"pressed {keys.strip()}"
+
+    if action == "wait":
+        sel = step.get("Selector")
+        txt = step.get("Text")
+        if isinstance(sel, str) and sel.strip():
+            await page.locator(sel.strip()).first.wait_for(state="visible", timeout=15000)
+            return page, f"waited for selector {sel.strip()}"
+        if isinstance(txt, str) and txt.strip():
+            await page.get_by_text(txt.strip()).first.wait_for(state="visible", timeout=15000)
+            return page, f"waited for text {txt.strip()!r}"
+        ms = opt_int(step, "WaitMs", 1000) or 1000
+        if ms < 0 or ms > 15000:
+            raise ToolError("WaitMs must be between 0 and 15000")
+        await asyncio.sleep(ms / 1000.0)
+        return page, f"waited {ms}ms"
+
+    if action == "read_text":
+        sel = step.get("Selector")
+        if isinstance(sel, str) and sel.strip():
+            content = await page.locator(sel.strip()).first.inner_text(timeout=15000)
+        else:
+            content = await page.evaluate(
+                "() => (document.body && document.body.innerText ? document.body.innerText : '')"
+            )
+        return page, "read_text:\n" + (content or "")[:6000]
+
+    raise ToolError(f"unsupported browser Action: {action!r}")
+
+
+async def _collect_devtools_sections(
+    page: Page,
+    *,
+    include_console: bool,
+    include_network: bool,
+    include_storage: bool,
+    listen_ms: int,
+) -> list[str]:
+    sections: list[str] = []
+    console_logs: list[str] = []
+    net_logs: list[str] = []
+
+    def _on_console(msg: Any) -> None:
+        if len(console_logs) < 40:
+            try:
+                console_logs.append(f"[{msg.type}] {str(msg.text)[:240]}")
+            except Exception:
+                pass
+
+    def _on_pageerror(err: Any) -> None:
+        if len(console_logs) < 40:
+            console_logs.append(f"[pageerror] {str(err)[:240]}")
+
+    def _on_response(resp: Any) -> None:
+        if len(net_logs) < 40:
+            try:
+                req = resp.request
+                net_logs.append(f"{resp.status} {req.method} {str(resp.url)[:180]}")
+            except Exception:
+                pass
+
+    if include_console:
+        page.on("console", _on_console)
+        page.on("pageerror", _on_pageerror)
+    if include_network:
+        page.on("response", _on_response)
+
+    if include_console or include_network:
+        try:
+            await asyncio.sleep(max(0.2, min(8.0, listen_ms / 1000.0)))
+        finally:
+            if include_console:
+                try:
+                    page.remove_listener("console", _on_console)
+                    page.remove_listener("pageerror", _on_pageerror)
+                except Exception:
+                    pass
+            if include_network:
+                try:
+                    page.remove_listener("response", _on_response)
+                except Exception:
+                    pass
+
+    if include_console:
+        sections.append(f"Console ({len(console_logs)}):")
+        sections.extend(f"- {line}" for line in (console_logs or ["(none captured during listen window)"]))
+
+    if include_network:
+        try:
+            perf_entries = await page.evaluate(
+                """() => performance.getEntriesByType('resource').slice(-25).map(e => ({
+                    name: String(e.name || '').slice(0, 180),
+                    initiator: e.initiatorType || '',
+                    status: e.responseStatus || 0,
+                    ms: Math.round(e.duration || 0)
+                }))"""
+            )
+        except Exception:
+            perf_entries = []
+        sections.append(f"Network live ({len(net_logs)}) & recent resources ({len(perf_entries or [])}):")
+        sections.extend(f"- {line}" for line in net_logs)
+        for item in perf_entries or []:
+            sections.append(
+                f"- [{item.get('initiator')}] status={item.get('status')} {item.get('ms')}ms {item.get('name')}"
+            )
+
+    if include_storage:
+        try:
+            cookies = await page.context.cookies(page.url)
+        except Exception:
+            cookies = []
+        cookie_rows = [
+            f"- {c.get('name')} (domain={c.get('domain')}, httpOnly={c.get('httpOnly')}, secure={c.get('secure')})"
+            for c in (cookies or [])[:30]
+        ]
+        try:
+            storage_meta = await page.evaluate(
+                """() => ({
+                    localStorage: Object.keys(localStorage).slice(0, 30).map(k => ({key: k, len: String(localStorage.getItem(k)||'').length})),
+                    sessionStorage: Object.keys(sessionStorage).slice(0, 30).map(k => ({key: k, len: String(sessionStorage.getItem(k)||'').length}))
+                })"""
+            )
+        except Exception:
+            storage_meta = {"localStorage": [], "sessionStorage": []}
+        sections.append(f"Cookies metadata ({len(cookies or [])}, values redacted):")
+        sections.extend(cookie_rows or ["- (none)"])
+        sections.append(
+            f"Storage keys: localStorage={storage_meta.get('localStorage')} | sessionStorage={storage_meta.get('sessionStorage')}"
+        )
+
+    return sections
+
+
+async def _handle_browser_inspect(ctx: AppContext, args: dict) -> list[dict]:
+    cdp_url = str(args.get("CdpUrl") or DEFAULT_CDP_URL).strip()
+    tab_index = opt_int(args, "TabIndex", None)
+    url = args.get("Url")
+    screenshot = opt_bool(args, "Screenshot", True)
+    launch_edge = opt_bool(args, "LaunchEdge", False)
+    include_console = opt_bool(args, "IncludeConsole", False)
+    include_network = opt_bool(args, "IncludeNetwork", False)
+    include_storage = opt_bool(args, "IncludeStorage", False)
+    listen_ms = opt_int(args, "ListenMs", 1500) or 1500
+    if not 200 <= listen_ms <= 8000:
+        raise ToolError("ListenMs must be between 200 and 8000")
+
+    if isinstance(url, str) and url.strip() and ctx.config.emergency_readonly:
+        raise ToolError("emergency read-only mode is active")
+
+    async with CDP_PAGE_LOCK:
+        async with async_playwright() as p:
+            browser = await _connect_cdp(p, cdp_url, launch_edge)
+            try:
+                pages, page = _pick_page(browser, tab_index)
+                if isinstance(url, str) and url.strip():
+                    await page.goto(url.strip(), wait_until="domcontentloaded", timeout=30000)
+                extra = await _collect_devtools_sections(
+                    page,
+                    include_console=include_console,
+                    include_network=include_network,
+                    include_storage=include_storage,
+                    listen_ms=listen_ms,
+                )
+                blocks = await _inspect_page_blocks(pages, page, screenshot)
+                if extra:
+                    blocks[0] = text(blocks[0]["text"] + "\n\n" + "\n".join(extra))
+                return blocks
+            finally:
+                await browser.close()
+
+
+async def _handle_browser_act(ctx: AppContext, args: dict) -> list[dict]:
+    if ctx.config.emergency_readonly:
+        raise ToolError("emergency read-only mode is active")
+    steps = args.get("Steps")
+    if steps is None:
+        steps = [args]
+    if not isinstance(steps, list) or not steps:
+        raise ToolError("Steps must be a non-empty list")
+    if len(steps) > 25:
+        raise ToolError("Steps cannot exceed 25 actions per call")
+    for idx, item in enumerate(steps):
+        if not isinstance(item, dict):
+            raise ToolError(f"Steps[{idx}] must be an object")
+
+    cdp_url = str(args.get("CdpUrl") or DEFAULT_CDP_URL).strip()
+    tab_index = opt_int(args, "TabIndex", None)
+    launch_edge = opt_bool(args, "LaunchEdge", False)
+    capture_after = opt_bool(args, "CaptureAfter", True)
+
+    async with CDP_PAGE_LOCK:
+        async with async_playwright() as p:
+            browser = await _connect_cdp(p, cdp_url, launch_edge)
+            try:
+                _, page = _pick_page(browser, tab_index)
+                logs: list[str] = []
+                for step in steps:
+                    marker = await _check_captcha(page)
+                    if marker:
+                        b64 = await _page_jpeg_b64(page)
+                        return [
+                            text(
+                                f"已停止：检测到人机验证/验证码 ({marker})。请用户直接在 Edge 窗口中手动完成验证后再继续。"
+                            ),
+                            {"type": "image", "data": b64, "mimeType": "image/jpeg"},
+                        ]
+                    page, msg = await _run_browser_step(browser, page, step)
+                    logs.append(msg)
+                    marker = await _check_captcha(page)
+                    if marker:
+                        b64 = await _page_jpeg_b64(page)
+                        return [
+                            text(
+                                f"已停止：执行后页面出现人机验证/验证码 ({marker})。请用户直接在 Edge 窗口中手动完成验证后再继续。"
+                            ),
+                            {"type": "image", "data": b64, "mimeType": "image/jpeg"},
+                        ]
+                out: list[dict] = [text("Executed:\n" + "\n".join(f"- {entry}" for entry in logs))]
+                if capture_after:
+                    b64 = await _page_jpeg_b64(page)
+                    out.append({"type": "image", "data": b64, "mimeType": "image/jpeg"})
+                return out
+            finally:
+                await browser.close()
+
+
+def handlers() -> dict[str, Handler]:
+    return {
+        "browser_inspect": _handle_browser_inspect,
+        "browser_act": _handle_browser_act,
+    }

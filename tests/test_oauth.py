@@ -1001,7 +1001,7 @@ async def test_sdk_client_full_flow(ws, tmp_path, monkeypatch):
                     initialized = await session.initialize()
                     assert initialized.server_info.name == "gemini-win-bridge"
                     tools = await session.list_tools()
-                    assert len(tools.tools) == 18
+                    assert len(tools.tools) == 35
         # The authorization issued exactly one access token, still live in
         # the provider's registry, and the SDK client kept the tokens.
         assert len(provider._access) == 1

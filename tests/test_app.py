@@ -41,6 +41,23 @@ TOOL_NAMES = {
     "apply_patch",
     "memory_read",
     "memory_update",
+    "desktop_snapshot",
+    "desktop_act",
+    "browser_inspect",
+    "browser_act",
+    "schedule_task",
+    "rules_skills",
+    "mcp_bridge",
+    "web_fetch",
+    "notify_user",
+    "gemini_web_agents",
+    "git_worktree",
+    "autopilot_run",
+    "dual_pipeline",
+    "goal_loop",
+    "task_watcher",
+    "swarm_board",
+    "workspace_checkpoint",
 }
 
 
@@ -74,7 +91,7 @@ def built(ctx):
 async def test_list_tools_returns_the_twelve_tools(built):
     _, dispatcher = built
     tools = (await list_tools()).tools
-    assert len(tools) == 18
+    assert len(tools) == 35
     assert {t.name for t in tools} == TOOL_NAMES
     assert dispatcher.tool_names()  # handlers registered
     by_name = {t.name: t for t in tools}

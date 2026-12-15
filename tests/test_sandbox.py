@@ -22,6 +22,10 @@ def bad(code, tools=TOOLS):
         Validator(tools).validate(parse_snippet(code))
 
 
+def test_match_class_keyword_escape_is_rejected():
+    bad("g = None\nfn = type(print)\nmatch print:\n    case fn(__globals__=g):\n        pass\nreturn g")
+
+
 class TestWhitelist:
     def test_matches_design_doc(self):
         assert set(SAFE_BUILTINS) == WHITELIST

@@ -89,3 +89,10 @@ def test_literal_dot_not_treated_as_regex(tmp_path):
     p.write_bytes(b"foo bar\nf.o\n")
     edit_file(str(p), "f.o", "F", False)
     assert p.read_bytes() == b"foo bar\nF\n"
+
+
+def test_edit_file_mixed_line_endings_preserves_majority_lf(tmp_path):
+    p = tmp_path / "mix.txt"
+    p.write_bytes(b"line1\nline2\r\nline3\nline4\nline5\n")
+    edit_file(str(p), "line4", "LINE4", False)
+    assert p.read_bytes() == b"line1\nline2\r\nline3\nLINE4\nline5\n"

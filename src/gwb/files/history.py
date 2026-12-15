@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 MAX_ENTRIES_PER_SESSION = 50
 MAX_BYTES_PER_SESSION = 200 * 1024 * 1024
+MAX_SESSION_DIRS = 30
 
 _SAFE_SID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -86,7 +87,7 @@ def _dir_size(path: Path) -> int:
     return total
 
 
-def _prune_session(session_dir: Path) -> None:
+def _prune_session(session_dir: Path, *, keep: Path | None = None) -> None:
     if not session_dir.is_dir():
         return
     entries: list[tuple[float, int, Path, int]] = []
@@ -110,15 +111,30 @@ def _prune_session(session_dir: Path) -> None:
                 created = 0.0
         entries.append((created, seq, child, _dir_size(child)))
 
-    # Oldest first so we can pop from index 0.
+    # Oldest first so we can pop from index 0, never deleting the snapshot just written.
     entries.sort(key=lambda item: (item[0], item[1], item[2].name))
     total_bytes = sum(item[3] for item in entries)
     while entries and (
         len(entries) > MAX_ENTRIES_PER_SESSION or total_bytes > MAX_BYTES_PER_SESSION
     ):
-        _, _, victim, size = entries.pop(0)
+        victim_idx = next((i for i, it in enumerate(entries) if it[2] != keep), None)
+        if victim_idx is None:
+            break
+        _, _, victim, size = entries.pop(victim_idx)
         total_bytes -= size
         shutil.rmtree(victim, ignore_errors=True)
+
+
+def _prune_old_sessions(root: Path, *, keep: Path) -> None:
+    if not root.is_dir():
+        return
+    dirs = [d for d in root.iterdir() if d.is_dir() and d != keep]
+    if len(dirs) + 1 <= MAX_SESSION_DIRS:
+        return
+    dirs.sort(key=lambda d: d.stat().st_mtime if d.exists() else 0.0)
+    excess = len(dirs) + 1 - MAX_SESSION_DIRS
+    for old_dir in dirs[:excess]:
+        shutil.rmtree(old_dir, ignore_errors=True)
 
 
 def record_snapshot(
@@ -166,7 +182,8 @@ def record_snapshot(
         json.dumps(manifest, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    _prune_session(session_dir)
+    _prune_session(session_dir, keep=entry_dir)
+    _prune_old_sessions(session_dir.parent, keep=session_dir)
     return SnapshotEntry(
         id=entry_id,
         seq=seq,

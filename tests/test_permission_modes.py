@@ -222,3 +222,31 @@ def test_web_turbo_two_step_confirm_and_history_restore(tmp_path, monkeypatch):
     )
     assert r3.status_code == 303
     assert f.read_text(encoding="utf-8") == "before"
+
+
+def test_skip_command_approval_permanent_bypass_and_emergency_guard(ctx_ws, tmp_path, monkeypatch):
+    from gwb.config import load_config, set_config_value
+
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    ctx, _ws = ctx_ws
+    ctx.config.permission_mode = "auto"
+    ctx.config.skip_command_approval = True
+
+    # Commands normally rejected (e.g. variable command name / rm -rf) pass without pending approvals.
+    assert command_tools._authorize(ctx, "if ($LASTEXITCODE -eq 0) { echo ok }", False, "s1") is None
+    assert command_tools._authorize(ctx, "rm -rf /tmp/nonexistent", False, "s1") is None
+    assert ctx.approvals.pending(time.time()) == []
+    assert any(
+        e.get("tool") == "run_command_permanent_bypass" and e.get("result") == "permanent-bypass"
+        for e in ctx.audit.recent(10)
+    )
+
+    # Emergency read-only still blocks all commands even when skip_command_approval=True.
+    ctx.config.emergency_readonly = True
+    rejected = command_tools._authorize(ctx, "echo ok", False, "s1")
+    assert rejected is not None and "read-only" in rejected.lower()
+
+    # Persistence check
+    saved = set_config_value("skipCommandApproval", "true")
+    assert saved.skip_command_approval is True
+    assert load_config().skip_command_approval is True

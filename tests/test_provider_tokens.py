@@ -142,3 +142,135 @@ def test_doctor_includes_dpapi_check(tmp_path, monkeypatch):
     checks = {c.name: c for c in run_doctor(None)}
     assert "dpapi" in checks
     assert checks["dpapi"].ok is True
+
+
+@pytest.mark.asyncio
+async def test_google_client_concurrent_refresh_grace_and_resource_preserved(tmp_path):
+    from mcp.server.auth.provider import TokenError
+
+    clients_path = tmp_path / "clients.json"
+    p1 = BridgeProvider(clients_path)
+    g_client = OAuthClientInformationFull(
+        client_id="g-client-1",
+        redirect_uris=["https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1"],
+        grant_types=["authorization_code", "refresh_token"],
+        scope="gemini-win-bridge",
+    )
+    p1._clients[g_client.client_id] = g_client
+    p1.save_clients()
+
+    pair1 = p1._issue_pair(g_client.client_id, ["gemini-win-bridge"], "https://bridge.example.com/mcp")
+    # Simulate initial access_token expired and evicted before refresh
+    p1._access[pair1.access_token].expires_at = int(time.time()) - 10
+    assert await p1.load_access_token(pair1.access_token) is None
+
+    # Concurrent Google RPC nodes hitting /token with the same old refresh_token
+    loaded1 = await p1.load_refresh_token(g_client, pair1.refresh_token)
+    assert loaded1 == pair1.refresh_token
+    new_pair_a = await p1.exchange_refresh_token(g_client, loaded1, ["gemini-win-bridge"])
+
+    loaded2 = await p1.load_refresh_token(g_client, pair1.refresh_token)
+    assert loaded2 == pair1.refresh_token
+    new_pair_b = await p1.exchange_refresh_token(g_client, loaded2, ["gemini-win-bridge"])
+
+    assert new_pair_a.access_token == new_pair_b.access_token
+    assert new_pair_a.refresh_token == new_pair_b.refresh_token
+    assert p1._access[new_pair_a.access_token].resource == "https://bridge.example.com/mcp"
+
+    # After explicit revocation, old refresh_token must fail immediately
+    await p1.revoke_token(new_pair_a.refresh_token)
+    with pytest.raises(TokenError) as exc:
+        await p1.exchange_refresh_token(g_client, pair1.refresh_token, ["gemini-win-bridge"])
+    assert exc.value.error == "invalid_grant"
+
+
+async def test_authorize_evicts_expired_and_rejects_long_state(tmp_path):
+    from mcp.server.auth.provider import AuthorizationParams, AuthorizeError
+    from gwb.auth.provider import PENDING_TTL
+
+    p = BridgeProvider(tmp_path / "clients.json", tmp_path / "tokens.dat")
+    p.set_issuer("https://example.test")
+    c = _register(p, "c1")
+
+    with pytest.raises(AuthorizeError):
+        await p.authorize(
+            c,
+            AuthorizationParams(
+                state="x" * 3000,
+                scopes=["gemini-win-bridge"],
+                code_challenge="ch1",
+                redirect_uri=c.redirect_uris[0],
+                redirect_uri_provided_explicitly=True,
+            ),
+        )
+
+    url1 = await p.authorize(
+        c,
+        AuthorizationParams(
+            state="ok",
+            scopes=["gemini-win-bridge"],
+            code_challenge="ch1",
+            redirect_uri=c.redirect_uris[0],
+            redirect_uri_provided_explicitly=True,
+        ),
+    )
+    req_id = url1.split("req=")[-1]
+    p._pending[req_id].created -= PENDING_TTL + 10
+    await p.authorize(
+        c,
+        AuthorizationParams(
+            state="ok2",
+            scopes=["gemini-win-bridge"],
+            code_challenge="ch2",
+            redirect_uri=c.redirect_uris[0],
+            redirect_uri_provided_explicitly=True,
+        ),
+    )
+    assert req_id not in p._pending
+
+
+async def test_sync_external_revocation_on_tokens_deleted_or_auth_rotated(tmp_path):
+    from gwb.auth import owner
+
+    owner.save_owner_token(tmp_path, "first-pw")
+    p = BridgeProvider(tmp_path / "clients.json", tmp_path / "tokens.dat")
+    c = _register(p, "c1")
+    pair = p._issue_pair(c.client_id, ["gemini-win-bridge"], None)
+    assert await p.load_access_token(pair.access_token) is not None
+
+    # Simulate `gwb password` deleting tokens.dat and rotating auth.json while server is running
+    (tmp_path / "tokens.dat").unlink()
+    owner.save_owner_token(tmp_path, "second-pw")
+    assert await p.load_access_token(pair.access_token) is None
+    assert not (tmp_path / "tokens.dat").exists()
+
+
+async def test_reauth_after_password_rotation_keeps_new_token(tmp_path):
+    from mcp.server.auth.provider import AuthorizationParams
+    from gwb.auth import owner
+
+    owner.save_owner_token(tmp_path, "pw-1")
+    p = BridgeProvider(tmp_path / "clients.json", tmp_path / "tokens.dat")
+    p.set_issuer("https://example.test")
+    c = _register(p, "c1")
+    old_pair = p._issue_pair(c.client_id, ["gemini-win-bridge"], None)
+    assert await p.load_access_token(old_pair.access_token) is not None
+
+    # Rotate password while running, then immediately authorize + issue new pair without hitting load_* first
+    (tmp_path / "tokens.dat").unlink()
+    owner.save_owner_token(tmp_path, "pw-2")
+    url = await p.authorize(
+        c,
+        AuthorizationParams(
+            state="s1",
+            scopes=["gemini-win-bridge"],
+            code_challenge="ch1",
+            redirect_uri=c.redirect_uris[0],
+            redirect_uri_provided_explicitly=True,
+        ),
+    )
+    req_id = url.split("req=")[-1]
+    code = p.issue_code(p.get_pending(req_id))
+    new_pair = await p.exchange_authorization_code(c, code)
+    # First MCP call after reconnect must keep the freshly issued access token!
+    assert await p.load_access_token(new_pair.access_token) is not None

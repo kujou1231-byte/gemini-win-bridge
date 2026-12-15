@@ -167,8 +167,18 @@ def test_creationflags():
     if sys.platform == "win32":
         assert creationflags(False) == subprocess.CREATE_NEW_PROCESS_GROUP
         assert creationflags(True) == (
-            subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         )
     else:
         assert creationflags(False) == 0
         assert creationflags(True) == 0
+
+
+def test_decode_output_falls_back_to_ansi_codepage():
+    import locale
+
+    from gwb.commands.runner import decode_output
+
+    assert decode_output("中文 ok".encode("utf-8")) == "中文 ok"
+    gbk = "中文".encode("gbk")
+    assert decode_output(gbk) == gbk.decode(locale.getencoding(), "replace")

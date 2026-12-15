@@ -709,6 +709,7 @@ def web_routes(
     owner_hash: str | None,
     csrf_secret: bytes | None = None,
     throttle: LoginThrottle | None = None,
+    auth_dir: Any = None,
 ) -> list[Route]:
     """The ``/web`` routes for *ctx*/*cfg*.
 
@@ -726,6 +727,25 @@ def web_routes(
     # Only the HTTPS-tunneled modes may mark the cookies Secure; plain
     # local mode serves http://127.0.0.1, where Secure would drop them.
     secure = cfg.connect in ("tailscale", "cloudflare", "public")
+    _cached_hash = owner_hash
+    _cached_mtime: int | None = None
+
+    def _current_owner_hash() -> str | None:
+        nonlocal _cached_hash, _cached_mtime
+        if auth_dir is None:
+            return owner_hash
+        from pathlib import Path
+        from gwb.auth.owner import load_owner_hash
+
+        auth_file = Path(auth_dir) / "auth.json"
+        try:
+            mtime = auth_file.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        if mtime != _cached_mtime:
+            _cached_mtime = mtime
+            _cached_hash = load_owner_hash(Path(auth_dir))
+        return _cached_hash
 
     def _headers() -> dict[str, str]:
         return dict(SECURITY_HEADERS)
@@ -766,8 +786,9 @@ def web_routes(
         Only a GET carries ``next`` — a POST target has no page to land
         on after logging in, so it just returns to the console home.
         """
-        if owner_hash is None or not verify_owner_cookie(
-            request.cookies.get(OWNER_COOKIE), owner_hash
+        cur_hash = _current_owner_hash()
+        if cur_hash is None or not verify_owner_cookie(
+            request.cookies.get(OWNER_COOKIE), cur_hash
         ):
             if request.method == "GET":
                 return _redirect(f"/web/login?next={request.url.path}")
@@ -808,7 +829,7 @@ def web_routes(
         )
 
     async def home(request: Request):
-        if owner_hash is None:
+        if _current_owner_hash() is None:
             return HTMLResponse(no_password_page(lang), headers=_headers())
         gate = require_owner(request)
         if gate is not None:
@@ -865,7 +886,7 @@ def web_routes(
         return response
 
     async def login_get(request: Request):
-        if owner_hash is None:
+        if _current_owner_hash() is None:
             return HTMLResponse(no_password_page(lang), headers=_headers())
         next_url = _safe_next(request.query_params.get("next"))
         remaining = throttle.is_locked(_client_key(request))
@@ -886,7 +907,8 @@ def web_routes(
         )
 
     async def login_post(request: Request):
-        if owner_hash is None:
+        cur_hash = _current_owner_hash()
+        if cur_hash is None:
             return PlainTextResponse(
                 t("web.no_password_yet", lang), status_code=403, headers=_headers()
             )
@@ -904,7 +926,7 @@ def web_routes(
                 429,
             )
         password = form.get("password")
-        if not isinstance(password, str) or not verify_token(password, owner_hash):
+        if not isinstance(password, str) or not verify_token(password, cur_hash):
             throttle.record_failure(key, time.time())
             return HTMLResponse(
                 render_login([("web.login_bad", {})], next_url, None, lang),
@@ -915,7 +937,7 @@ def web_routes(
         response = _redirect(next_url)
         now = time.time()
         _set_cookie(
-            response, OWNER_COOKIE, make_owner_cookie(owner_hash, now), OWNER_MAX_AGE
+            response, OWNER_COOKIE, make_owner_cookie(cur_hash, now), OWNER_MAX_AGE
         )
         _set_cookie(
             response, CSRF_COOKIE, make_csrf_token(csrf_secret), OWNER_MAX_AGE
@@ -1144,17 +1166,20 @@ def web_routes(
         sid = str(form.get("session_id") or "")
         mode = str(form.get("confinement") or "")
         bound_raw = str(form.get("bound_root") or "").strip()
-        if not sid or mode not in CONFINEMENT_MODES:
+        if not sid or mode not in CONFINEMENT_MODES or not ctx.sessions.has(sid):
             return PlainTextResponse(
                 t("web.not_found", lang), status_code=400, headers=_headers()
             )
-        session = ctx.sessions.get(sid)
-        session.confinement = mode
+        resolved_bound: str | None = None
         if bound_raw:
             try:
-                session.bound_root = ctx.guard.resolve_read(bound_raw)
+                resolved_bound = ctx.guard.resolve_read(bound_raw)
             except PathError as exc:
                 return PlainTextResponse(str(exc), status_code=400, headers=_headers())
+        session = ctx.sessions.get(sid)
+        session.confinement = mode
+        if resolved_bound is not None:
+            session.bound_root = resolved_bound
         if session.bound_root:
             ws = ctx.guard.workspace_for(session.bound_root)
             if ws is not None:

@@ -18,7 +18,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 
-from gwb.commands.runner import resolve_shell
+from gwb.commands.runner import decode_output, resolve_shell
 from gwb.config import Config, config_dir
 from gwb.i18n import t
 
@@ -164,12 +164,11 @@ def _check_config_dir() -> Check:
             proc = subprocess.run(
                 ["icacls", str(directory)],
                 capture_output=True,
-                text=True,
                 timeout=10,
             )
         except (OSError, subprocess.SubprocessError):
             proc = None
-        out = (proc.stdout if proc is not None else "") or ""
+        out = decode_output(proc.stdout or b"") if proc is not None else ""
         if proc is not None and proc.returncode == 0 and (
             "Everyone" in out or "BUILTIN\\Users" in out
         ):

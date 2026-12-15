@@ -52,7 +52,9 @@ def edit_file(
         raise PathError(
             "file contains NUL bytes; edit refused to avoid corruption"
         )
-    crlf = "\r\n" in text
+    crlf_count = text.count("\r\n")
+    lf_only_count = text.count("\n") - crlf_count
+    use_crlf = crlf_count > 0 and crlf_count >= lf_only_count
     norm = text.replace("\r\n", "\n")
     t = target.replace("\r\n", "\n")
     r = replacement.replace("\r\n", "\n")
@@ -64,9 +66,12 @@ def edit_file(
             f"Target matches {n} times; "
             "add surrounding context or set ReplaceAll=true"
         )
-    out = norm.replace(t, r) if replace_all else norm.replace(t, r, 1)
-    if crlf:
-        out = out.replace("\n", "\r\n")
+    if crlf_count > 0 and lf_only_count > 0 and text.count(target) == n:
+        out = text.replace(target, replacement) if replace_all else text.replace(target, replacement, 1)
+    else:
+        out = norm.replace(t, r) if replace_all else norm.replace(t, r, 1)
+        if use_crlf:
+            out = out.replace("\n", "\r\n")
     data = (_BOM if has_bom else b"") + out.encode("utf-8")
     if callable(before_write):
         before_write(path)

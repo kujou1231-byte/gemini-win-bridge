@@ -326,6 +326,23 @@ def test_tool_names_follow_registration_order(ctx):
         "run_command",
         "manage_task",
         "server_info",
+        "desktop_snapshot",
+        "desktop_act",
+        "browser_inspect",
+        "browser_act",
+        "schedule_task",
+        "rules_skills",
+        "mcp_bridge",
+        "web_fetch",
+        "notify_user",
+        "gemini_web_agents",
+        "git_worktree",
+        "autopilot_run",
+        "dual_pipeline",
+        "goal_loop",
+        "task_watcher",
+        "swarm_board",
+        "workspace_checkpoint",
     ]
 
 

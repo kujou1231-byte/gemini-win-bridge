@@ -130,7 +130,7 @@ async def test_serve_lifecycle(ws, tmp_path, monkeypatch):
                 result = await session.initialize()
                 assert result.server_info.name == "gemini-win-bridge"
                 tools = await session.list_tools()
-                assert len(tools.tools) == 18
+                assert len(tools.tools) == 35
                 info_result = await session.call_tool("server_info", {})
                 assert not info_result.is_error
                 assert "connect" in info_result.content[0].text
