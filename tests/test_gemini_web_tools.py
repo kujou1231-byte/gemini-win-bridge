@@ -1790,3 +1790,22 @@ async def test_auto_continue_ignores_busy_deep_research_tab(ws, tmp_path, monkey
     res = await gemini_web_tools.trigger_auto_continue(ctx, delay_s=0, require_incomplete_reply=True)
     assert res.get("sent") is True, res
     assert res["chatId"] == "gwb_chat_2"
+
+
+def test_extract_turn_hints_filters_interpreter_and_generic_stopwords(monkeypatch):
+    from gwb.tools.dispatcher import _extract_turn_hints
+
+    monkeypatch.setenv("USERNAME", "AliceDev")
+    args = {
+        "CommandLine": (
+            r'C:\Users\AliceDev\AppData\Local\Programs\Python\Python314\python.exe '
+            r'D:\gemini\demo_video_plan\scripts\run_preflight.py'
+        ),
+        "Workdir": r"D:\gemini\demo_video_plan\artifacts",
+    }
+    hints = _extract_turn_hints(args)
+    low = {h.lower() for h in hints}
+    assert "demo_video_plan" in low
+    assert "run_preflight.py" in low
+    for noisy in ("python.exe", "python314", "alicedev", "gemini", "scripts", "artifacts", "programs"):
+        assert noisy not in low, f"noisy hint leaked: {noisy} in {hints}"

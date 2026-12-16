@@ -24,6 +24,7 @@ import contextvars
 import inspect
 import json
 import os
+from pathlib import Path
 import re
 import time
 from typing import Awaitable, Callable
@@ -253,8 +254,43 @@ _HINT_STOPWORDS = frozenset(
         "下载",
         "documents",
         "desktop",
+        "gemini",
+        "scripts",
+        "script",
+        "artifacts",
+        "artifact",
+        "output",
+        "outputs",
+        "logs",
+        "log",
+        "data",
+        "tools",
+        "config",
+        "programs",
+        "python.exe",
+        "python3.exe",
+        "node.exe",
+        "pwsh.exe",
+        "powershell.exe",
+        "cmd.exe",
+        "git.exe",
+        "cargo.exe",
+        "bash.exe",
     }
 )
+
+_INTERPRETER_EXES = frozenset(
+    {
+        "python.exe",
+        "python3.exe",
+        "node.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "bash.exe",
+    }
+)
+_PY_VER_RE = re.compile(r"^python3\d*$", re.IGNORECASE)
 
 
 _PATH_IN_TEXT_RE = re.compile(r"(?:[A-Za-z]:[\\/]+|/)[^\s\"'<>|;,()`]+")
@@ -334,16 +370,26 @@ def _extract_turn_hints(args: dict) -> list[str]:
                 paths.extend(_PATH_IN_TEXT_RE.findall(val[:4000]))
     hints: list[str] = []
     seen: set[str] = set()
+    os_user = (os.environ.get("USERNAME") or os.environ.get("USER") or Path.home().name or "").strip().lower()
 
     def _add(tok: str) -> None:
         tok = tok.strip(".*+-")
         low = tok.lower()
-        if 3 <= len(tok) <= 48 and low not in _HINT_STOPWORDS and not tok.isdigit() and low not in seen:
+        if (
+            3 <= len(tok) <= 48
+            and low not in _HINT_STOPWORDS
+            and (not os_user or low != os_user)
+            and not _PY_VER_RE.match(low)
+            and not tok.isdigit()
+            and low not in seen
+        ):
             seen.add(low)
             hints.append(tok)
 
     for p in paths:
         segs = [s for s in re.split(r"[\\/]+", p.strip("\\/ ")) if s and not s.endswith(":")]
+        if not segs or segs[-1].lower() in _INTERPRETER_EXES:
+            continue
         for seg in [*segs[:3], *segs[-2:]]:
             _add(seg)
     for src in sources:
