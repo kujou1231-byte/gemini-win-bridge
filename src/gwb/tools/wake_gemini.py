@@ -9,9 +9,15 @@ import os
 import re
 import time
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover
+    msvcrt = None  # type: ignore[assignment]
 
 from gwb.commands.runner import decode_output
 from gwb.config import config_dir, load_config
@@ -288,6 +294,56 @@ def _persist_alpha_bug_reports(advice: dict[str, Any], report_dir: Path) -> int:
     return persisted
 
 
+_JOB_LOCKS_DIR = "wake-jobs"
+
+
+@contextmanager
+def _try_job_lock(name: str):
+    """Acquire non-blocking exclusive per-job lock; yields True if acquired, False if another run holds it."""
+    lock_dir = config_dir() / _JOB_LOCKS_DIR
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name or "job"))
+    lock_path = lock_dir / f".{safe}.lock"
+    fh = open(lock_path, "a+", encoding="utf-8")
+    acquired = False
+    try:
+        if msvcrt is not None:
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                acquired = True
+            except OSError:
+                acquired = False
+        else:  # pragma: no cover
+            import fcntl
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError:
+                acquired = False
+        if acquired:
+            fh.seek(0)
+            fh.truncate()
+            fh.write(f"{os.getpid()}\n")
+            fh.flush()
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                if msvcrt is not None:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:  # pragma: no cover
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
 async def _set_tab_owner(page: Any, owner: str, *, add_init: bool = True) -> None:
     if add_init and hasattr(page, "add_init_script"):
         await page.add_init_script(f"window.name = {json.dumps(owner)};")
@@ -352,6 +408,9 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
                 if main is not None:
                     page = main
                     orig_name = str(await page.evaluate("() => String(window.name || '')"))
+                    busy_fn = getattr(gw, "_is_driver_busy_page", None)
+                    if callable(busy_fn) and await busy_fn(page):
+                        raise RuntimeError("Alpha persistent chat is currently owned by another active run")
                     await _set_tab_owner(page, owner, add_init=False)
                 else:
                     ctx = browser.contexts[0] if getattr(browser, "contexts", None) else await browser.new_context()
@@ -469,27 +528,31 @@ async def run_wake_job(name: str) -> Path:
         def note(message: str) -> None:
             with events.open("a", encoding="utf-8") as f:
                 print(datetime.now().isoformat(timespec="seconds"), message, file=f)
-        enable_mcp = bool(cfg.get("enableMcp", False))
-        timeout_sec = _resolve_timeout_sec(cfg, 240, enable_mcp=enable_mcp)
-        cdp_port = browser_tools._cdp_port(cdp_url)
-        note(
-            f"start CDP {cdp_port} {cfg['alphaBase']} persistent={bool(cfg.get('persistentTaskChat', False))} "
-            f"mcp={enable_mcp} timeout={timeout_sec}s"
-        )
-        try:
-            reply = await _alpha_task(prompt, cdp_url, launch_edge, timeout_sec, cfg)
-        except Exception as exc:
-            note(f"failed {type(exc).__name__} {str(exc).splitlines()[0][:120]}")
-            raise
-        note("Task verified, received " + reply)
-        advice = _parse_alpha_advice(reply)
-        if advice is not None:
-            persisted = _persist_alpha_bug_reports(advice, report_dir)
-            if persisted > 0:
-                note(f"persisted {persisted} bug_report(s)")
-        path = report_dir / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.md"
-        path.write_text("# Gemini Task verified\n\n" + reply + "\n", encoding="utf-8")
-        return path
+        with _try_job_lock(name) as acquired:
+            if not acquired:
+                note("skipped: active wake run already holds lock")
+                return report_dir
+            enable_mcp = bool(cfg.get("enableMcp", False))
+            timeout_sec = _resolve_timeout_sec(cfg, 240, enable_mcp=enable_mcp)
+            cdp_port = browser_tools._cdp_port(cdp_url)
+            note(
+                f"start CDP {cdp_port} {cfg['alphaBase']} persistent={bool(cfg.get('persistentTaskChat', False))} "
+                f"mcp={enable_mcp} timeout={timeout_sec}s"
+            )
+            try:
+                reply = await _alpha_task(prompt, cdp_url, launch_edge, timeout_sec, cfg)
+            except Exception as exc:
+                note(f"failed {type(exc).__name__} {str(exc).splitlines()[0][:120]}")
+                raise
+            note("Task verified, received " + reply)
+            advice = _parse_alpha_advice(reply)
+            if advice is not None:
+                persisted = _persist_alpha_bug_reports(advice, report_dir)
+                if persisted > 0:
+                    note(f"persisted {persisted} bug_report(s)")
+            path = report_dir / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.md"
+            path.write_text("# Gemini Task verified\n\n" + reply + "\n", encoding="utf-8")
+            return path
 
     enable_mcp = bool(cfg.get("enableMcp", True))
     timeout_sec = _resolve_timeout_sec(cfg, 180, enable_mcp=enable_mcp)

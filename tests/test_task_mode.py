@@ -610,3 +610,97 @@ async def test_alpha_watchdog_persists_and_deduplicates_bug_reports(tmp_path, mo
     assert "persisted 2 bug_report(s)" in log_text
 
 
+@pytest.mark.asyncio
+async def test_alpha_task_refuses_to_clobber_active_busy_tab_lease(monkeypatch):
+    import time as _time
+
+    active_lease = f"{gw._DRIVER_BUSY_TAB_NAME}:{int((_time.time() + 120) * 1000)}"
+
+    class BusyPage:
+        def __init__(self):
+            self.url = "https://gemini.google.com/u/1/app/692affcd4d258bc8"
+            self.win_name = active_lease
+
+        def is_closed(self):
+            return False
+
+        async def evaluate(self, expr: str, arg=None):
+            if "window.name = owner" in expr or "window.name = n" in expr:
+                self.win_name = str(arg or "")
+                return self.win_name
+            if "String(window.name" in expr:
+                return self.win_name
+            return None
+
+    class FakeBrowser:
+        def __init__(self, pages):
+            self.pages = pages
+
+        async def close(self):
+            return None
+
+    class FakePW:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    busy_page = BusyPage()
+    browser = FakeBrowser([busy_page])
+    monkeypatch.setattr(gw, "async_playwright", lambda: FakePW())
+    monkeypatch.setattr(wake_gemini.browser_tools, "_connect_cdp", AsyncMock(return_value=browser))
+    monkeypatch.setattr(wake_gemini.browser_tools, "_all_pages", lambda b: b.pages)
+
+    cfg = {
+        "alphaBase": "https://gemini.google.com/u/1/app",
+        "alphaChatId": "692affcd4d258bc8",
+        "persistentTaskChat": True,
+        "enableMcp": True,
+        "timeoutSec": 240,
+    }
+    with pytest.raises(RuntimeError, match="owned by another active run"):
+        await wake_gemini._alpha_task("ping", "http://127.0.0.1:9223", False, 240, cfg)
+    assert busy_page.win_name == active_lease
+
+
+@pytest.mark.asyncio
+async def test_run_wake_job_skips_when_job_lock_is_already_held(tmp_path, monkeypatch):
+    cfg_dir = tmp_path / "gwb_cfg"
+    report_dir = tmp_path / "research"
+    (cfg_dir / "wake-jobs").mkdir(parents=True)
+    (cfg_dir / "wake-jobs" / "alpha-24h-watchdog.json").write_text(
+        json.dumps(
+            {
+                "prompt": "check",
+                "cdpUrl": "http://127.0.0.1:9223",
+                "alphaBase": "https://gemini.google.com/u/1/app",
+                "reportDir": str(report_dir),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(wake_gemini, "config_dir", lambda: cfg_dir)
+    monkeypatch.setattr(wake_gemini, "load_config", lambda: SimpleNamespace(emergency_readonly=False))
+
+    called = False
+
+    async def should_not_run(*_a, **_kw):
+        nonlocal called
+        called = True
+        return '{"region":"DEU","focus":"cost"}'
+
+    monkeypatch.setattr(wake_gemini, "_alpha_task", should_not_run)
+
+    with wake_gemini._try_job_lock("alpha-24h-watchdog") as held_by_first:
+        assert held_by_first is True
+        res = await wake_gemini.run_wake_job("alpha-24h-watchdog")
+        assert res == report_dir
+        assert called is False
+
+    assert "skipped: active wake run already holds lock" in (report_dir / "alpha_task_events.log").read_text(encoding="utf-8")
+    res_after = await wake_gemini.run_wake_job("alpha-24h-watchdog")
+    assert called is True
+    assert res_after.is_file()
+
+
