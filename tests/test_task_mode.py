@@ -1,7 +1,13 @@
-from unittest.mock import MagicMock, AsyncMock
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
+
 from gwb.tools.dispatcher import ToolError
 from gwb.tools import gemini_web_tools as gw
+from gwb.tools import wake_gemini
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("marker", ["aria-selected", "aria-pressed"])
@@ -26,6 +32,7 @@ async def test_enter_then_recheck_task(marker):
         await gw._require_task_mode(page, select=False)
     tab.click.assert_awaited_once()
 
+
 @pytest.mark.asyncio
 async def test_no_tab_no_prompt(monkeypatch):
     page = MagicMock(url="https://gemini.google.com/u/1/app")
@@ -36,3 +43,253 @@ async def test_no_tab_no_prompt(monkeypatch):
         await gw._send_prompt_on_page(page,"test",[],enable_mcp=False)
     page.keyboard.insert_text.assert_not_called()
     page.keyboard.press.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_require_task_mode_accepts_existing_remy_chat():
+    class FakeLocator:
+        async def count(self):
+            return 1
+
+    class ExistingTaskPage:
+        url = "https://gemini.google.com/u/1/app/692affcd4d258bc8"
+
+        def locator(self, sel: str):
+            assert sel == "chat-window.is-remy-mode"
+            return FakeLocator()
+
+    await gw._require_task_mode(ExistingTaskPage(), select=True)
+    await gw._require_task_mode(ExistingTaskPage(), select=False)
+
+
+def test_alpha_advice_parsing_simple_and_enriched():
+    simple = wake_gemini._parse_alpha_advice('{"region":"DEU","focus":"cost"}')
+    assert simple == {"region": "DEU", "focus": "cost"}
+
+    enriched_text = (
+        "已完成 4 小时指标核验。\n```json\n"
+        '{"region":"GLB","universe":"TOP3000","focus":"orthogonal",'
+        '"priority_remedy_ids":["rem_1","rem_2"],"stop_datasets":["fundamental6"]}\n```'
+    )
+    enriched = wake_gemini._parse_alpha_advice(enriched_text)
+    assert enriched is not None
+    assert enriched["region"] == "GLB"
+    assert enriched["universe"] == "TOP3000"
+    assert enriched["focus"] == "orthogonal"
+    assert enriched["priority_remedy_ids"] == ["rem_1", "rem_2"]
+    assert enriched["stop_datasets"] == ["fundamental6"]
+
+    serialized = wake_gemini._serialize_alpha_advice(enriched)
+    assert json.loads(serialized) == enriched
+
+    # Reject unknown fields or disallowed enum values
+    assert wake_gemini._parse_alpha_advice('{"region":"CHN","focus":"cost"}') is None
+    assert wake_gemini._parse_alpha_advice('{"region":"DEU","focus":"command"}') is None
+    assert wake_gemini._parse_alpha_advice('{"region":"DEU","focus":"cost","exec":"rm"}') is None
+    assert wake_gemini._parse_alpha_advice('{"region":"DEU","focus":"cost","universe":""}') is None
+    assert wake_gemini._parse_alpha_advice('{"region":"DEU","focus":"cost","stop_datasets":[123]}') is None
+
+
+def test_resolve_timeout_sec_with_mcp():
+    assert wake_gemini._resolve_timeout_sec({"timeoutSec": 240}, 240, enable_mcp=False) == 240
+    assert wake_gemini._resolve_timeout_sec({"timeoutSec": 240}, 240, enable_mcp=True) == 480
+    assert wake_gemini._resolve_timeout_sec({"TimeoutSec": 600}, 240, enable_mcp=True) == 600
+    assert wake_gemini._resolve_timeout_sec({}, 180, enable_mcp=True) == 480
+
+
+@pytest.mark.asyncio
+async def test_alpha_task_persistent_chat_reuse_and_fallback_recreate(tmp_path, monkeypatch):
+    class FakePage:
+        def __init__(self, url: str, *, remy: bool = True):
+            self.url = url
+            self.remy = remy
+            self.win_name = "__gwb_worker_tab__"
+            self.closed = False
+            self.init_scripts: list[str] = []
+            self.gotos: list[str] = []
+
+        def is_closed(self):
+            return self.closed
+
+        async def close(self):
+            self.closed = True
+
+        async def add_init_script(self, script: str):
+            self.init_scripts.append(script)
+
+        async def evaluate(self, expr: str, arg=None):
+            if "window.name = owner" in expr or "window.name = n" in expr:
+                self.win_name = str(arg or "")
+                return self.win_name
+            if "window.name === owner" in expr:
+                return self.win_name == arg
+            if "String(window.name" in expr:
+                return self.win_name
+            return None
+
+    class FakeContext:
+        def __init__(self, pages_list):
+            self.pages_list = pages_list
+
+        async def new_page(self):
+            pg = FakePage("about:blank", remy=False)
+            self.pages_list.append(pg)
+            return pg
+
+    class FakeBrowser:
+        def __init__(self, pages_list):
+            self.pages_list = pages_list
+            self.contexts = [FakeContext(pages_list)]
+
+        async def close(self):
+            return None
+
+    class FakePW:
+        def __init__(self, browser):
+            self._browser = browser
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    async def fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr(wake_gemini.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(gw.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(gw, "_page_state_issue", AsyncMock(return_value=None))
+    monkeypatch.setattr(gw, "_find_first_visible", AsyncMock(return_value=object()))
+    monkeypatch.setattr(gw, "_wait_idle_before_send", AsyncMock(return_value=True))
+    monkeypatch.setattr(gw, "_is_generating", AsyncMock(return_value=False))
+
+    # Case 1: Reuse existing persistent Task chat with MCP enabled + enriched tactical JSON
+    main_page = FakePage("https://gemini.google.com/u/1/app/692affcd4d258bc8", remy=True)
+    browser1 = FakeBrowser([main_page])
+    monkeypatch.setattr(gw, "async_playwright", lambda: FakePW(browser1))
+    monkeypatch.setattr(wake_gemini.browser_tools, "_connect_cdp", AsyncMock(return_value=browser1))
+    monkeypatch.setattr(wake_gemini.browser_tools, "_all_pages", lambda b: b.pages_list)
+    monkeypatch.setattr(gw, "_is_existing_task_chat", AsyncMock(return_value=True))
+
+    sent_calls = []
+
+    async def fake_send(pg, prompt, files, *, enable_mcp=True, new_chat=False, task_mode=None):
+        sent_calls.append(
+            {"url": pg.url, "enable_mcp": enable_mcp, "new_chat": new_chat, "task_mode": task_mode}
+        )
+        return (1, "old")
+
+    enriched_reply = (
+        '{"region":"DEU","universe":"TOP500","focus":"coverage",'
+        '"priority_remedy_ids":["rem_42"],"stop_datasets":["model25"]}'
+    )
+    monkeypatch.setattr(gw, "_send_prompt_on_page", fake_send)
+    monkeypatch.setattr(gw, "_extract_last_response", AsyncMock(return_value=(2, enriched_reply)))
+
+    cfg1 = {
+        "alphaBase": "https://gemini.google.com/u/1/app",
+        "alphaChatId": "692affcd4d258bc8",
+        "persistentTaskChat": True,
+        "enableMcp": True,
+        "timeoutSec": 240,
+    }
+    res1 = await wake_gemini._alpha_task("mine alpha", "http://127.0.0.1:9222", False, 480, cfg1)
+    assert json.loads(res1)["priority_remedy_ids"] == ["rem_42"]
+    assert json.loads(res1)["stop_datasets"] == ["model25"]
+    assert sent_calls == [
+        {
+            "url": "https://gemini.google.com/u/1/app/692affcd4d258bc8",
+            "enable_mcp": True,
+            "new_chat": False,
+            "task_mode": True,
+        }
+    ]
+    assert main_page.closed is False
+    assert main_page.win_name == "__gwb_worker_tab__"
+
+    # Case 2: Old persistent chat ID gone (redirected back to /app) -> fallback to recreate Task chat
+    browser2 = FakeBrowser([])
+    monkeypatch.setattr(gw, "async_playwright", lambda: FakePW(browser2))
+    monkeypatch.setattr(wake_gemini.browser_tools, "_connect_cdp", AsyncMock(return_value=browser2))
+
+    async def fake_goto(pg, url, timeout_ms=30000):
+        pg.gotos.append(url)
+        # Simulate Gemini redirecting missing chatId back to /u/1/app
+        pg.url = "https://gemini.google.com/u/1/app" if "gone_cid_999" in url else url
+
+    req_task_calls = []
+
+    async def fake_require_task(pg, *, select: bool):
+        req_task_calls.append(select)
+
+    sent_calls.clear()
+    monkeypatch.setattr(gw, "_safe_goto", fake_goto)
+    monkeypatch.setattr(gw, "_is_existing_task_chat", AsyncMock(return_value=False))
+    monkeypatch.setattr(gw, "_require_task_mode", fake_require_task)
+    monkeypatch.setattr(gw, "_extract_last_response", AsyncMock(return_value=(1, '{"region":"GBR","focus":"cost"}')))
+
+    cfg2 = {
+        "alphaBase": "https://gemini.google.com/u/1/app",
+        "alphaChatId": "gone_cid_999",
+        "persistentTaskChat": True,
+        "enableMcp": True,
+        "timeoutSec": 240,
+    }
+    res2 = await wake_gemini._alpha_task("mine alpha", "http://127.0.0.1:9222", False, 480, cfg2)
+    assert json.loads(res2) == {"region": "GBR", "focus": "cost"}
+    assert req_task_calls == [True]
+    assert sent_calls == [
+        {
+            "url": "https://gemini.google.com/u/1/app",
+            "enable_mcp": True,
+            "new_chat": True,
+            "task_mode": True,
+        }
+    ]
+    assert browser2.pages_list[0].closed is True
+    assert browser2.pages_list[0].init_scripts
+
+
+@pytest.mark.asyncio
+async def test_alpha_watchdog_run_wake_job_writes_verified_report_and_scales_mcp_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    jobs_dir = tmp_path / "cfg" / "wake-jobs"
+    jobs_dir.mkdir(parents=True)
+    report_dir = tmp_path / "research_gbr_deu"
+    (jobs_dir / "alpha-24h-watchdog.json").write_text(
+        json.dumps(
+            {
+                "name": "alpha-24h-watchdog",
+                "alphaBase": "https://gemini.google.com/u/1/app",
+                "alphaChatId": "692affcd4d258bc8",
+                "persistentTaskChat": True,
+                "enableMcp": True,
+                "timeoutSec": 240,
+                "prompt": "Run alpha check",
+                "reportDir": str(report_dir),
+                "cdpUrl": "http://127.0.0.1:9222",
+                "launchEdge": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(wake_gemini, "load_config", lambda: SimpleNamespace(emergency_readonly=False))
+
+    seen = {}
+
+    async def fake_alpha(prompt, cdp_url, launch, timeout, cfg):
+        seen["timeout"] = timeout
+        seen["persistent"] = cfg.get("persistentTaskChat")
+        return '{"region":"DEU","universe":"TOP500","focus":"coverage","priority_remedy_ids":["r1"],"stop_datasets":["d1"]}'
+
+    monkeypatch.setattr(wake_gemini, "_alpha_task", fake_alpha)
+    out = await wake_gemini.run_wake_job("alpha-24h-watchdog")
+    assert seen["timeout"] == 480
+    assert seen["persistent"] is True
+    text = out.read_text(encoding="utf-8")
+    assert text.startswith("# Gemini Task verified\n\n")
+    payload = json.loads(text.split("\n\n", 1)[1])
+    assert payload["region"] == "DEU"
+    assert payload["priority_remedy_ids"] == ["r1"]
+    assert payload["stop_datasets"] == ["d1"]

@@ -1809,3 +1809,154 @@ def test_extract_turn_hints_filters_interpreter_and_generic_stopwords(monkeypatc
     assert "run_preflight.py" in low
     for noisy in ("python.exe", "python314", "alicedev", "gemini", "scripts", "artifacts", "programs"):
         assert noisy not in low, f"noisy hint leaked: {noisy} in {hints}"
+
+
+async def test_extract_last_response_task_containers_and_no_stale_fallback():
+    class FakeNode:
+        def __init__(self, txt: str = "", children: dict | None = None):
+            self._txt = txt
+            self._children = children or {}
+
+        async def inner_text(self, **_kwargs):
+            return self._txt
+
+        def locator(self, sel: str):
+            return FakeNodeList(self._children.get(sel, []))
+
+    class FakeNodeList:
+        def __init__(self, items):
+            self._items = list(items)
+
+        async def count(self):
+            return len(self._items)
+
+        def nth(self, idx: int):
+            return self._items[idx]
+
+    class FakeDOMPage:
+        def __init__(self, mapping):
+            self._mapping = mapping
+
+        def locator(self, sel: str):
+            return FakeNodeList(self._mapping.get(sel, []))
+
+    # Case 1: Latest model-response has empty markdown/message-content -> never return turn-1 markdown
+    old_mr = FakeNode(children={".markdown": [FakeNode("上一轮旧回复")]})
+    new_empty_mr = FakeNode(children={".markdown": [], "message-content": [FakeNode("")]})
+    pg_multi = FakeDOMPage(
+        {
+            "model-response": [old_mr, new_empty_mr],
+            "model-response .markdown": [FakeNode("上一轮旧回复")],
+        }
+    )
+    assert await gemini_web_tools._extract_last_response(pg_multi) == (2, "")
+
+    # Case 2: Task reply rendered inside model-response-content or spark-waiting-for-user-banner
+    task_mr = FakeNode(
+        children={
+            ".markdown": [],
+            "message-content": [FakeNode("")],
+            "model-response-content": [FakeNode("Task plan output")],
+        }
+    )
+    pg_task = FakeDOMPage({"model-response": [old_mr, task_mr]})
+    assert await gemini_web_tools._extract_last_response(pg_task) == (2, "Task plan output")
+
+    # Case 3: Standalone Task banner without model-response wrapper
+    pg_standalone = FakeDOMPage(
+        {
+            "model-response": [],
+            "spark-waiting-for-user-banner": [FakeNode("等待用户确认继续")],
+        }
+    )
+    assert await gemini_web_tools._extract_last_response(pg_standalone) == (1, "等待用户确认继续")
+
+
+async def test_task_mode_flag_in_run_parallel_and_followup(ws, tmp_path, monkeypatch):
+    disp = Dispatcher(_make_ctx(ws, tmp_path), HANDLERS)
+
+    captured = []
+
+    async def fake_send_and_collect(prompt, **kwargs):
+        captured.append((prompt, kwargs))
+        return {
+            "chatId": "task_c1",
+            "url": "https://gemini.google.com/u/1/app/task_c1",
+            "title": "Task",
+            "reply": "ok",
+            "deleted": False,
+        }
+
+    monkeypatch.setattr(gemini_web_tools, "send_and_collect_on_chat", fake_send_and_collect)
+    blocks, err = await disp.call(
+        "gemini_web_agents",
+        {
+            "Action": "run_parallel",
+            "TaskMode": True,
+            "TimeoutSec": 480,
+            "Tasks": [{"Role": "Miner", "Prompt": "check"}],
+        },
+    )
+    assert not err, blocks
+    assert captured[0][1]["task_mode"] is True
+    assert captured[0][1]["timeout_s"] == 480
+
+    # Verify followup with TaskMode=True enforces _require_task_mode on existing chat_id
+    class FakePage:
+        url = "https://gemini.google.com/u/1/app/existing123"
+
+        async def bring_to_front(self):
+            return None
+
+    class FakeBrowser:
+        async def close(self):
+            return None
+
+    class FakePW:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    fake_pg = FakePage()
+    req_calls = []
+
+    async def fake_connect(_p, _cdp, _launch):
+        return FakeBrowser()
+
+    async def fake_primary(_b, chat_id=None):
+        return fake_pg
+
+    async def fake_idle(_pg):
+        return True
+
+    async def fake_require(pg, *, select: bool):
+        req_calls.append((pg.url, select))
+
+    async def fake_send_wait(pg, prompt, files, timeout_s, *, enable_mcp=True, new_chat=False, task_mode=None):
+        if task_mode:
+            await gemini_web_tools._require_task_mode(pg, select=True)
+        assert timeout_s == 480
+        return "followup-ok"
+
+    monkeypatch.setattr(gemini_web_tools, "async_playwright", lambda: FakePW())
+    monkeypatch.setattr(gemini_web_tools.browser_tools, "_connect_cdp", fake_connect)
+    monkeypatch.setattr(gemini_web_tools, "_get_or_create_primary_page", fake_primary)
+    monkeypatch.setattr(gemini_web_tools, "_wait_idle_before_send", fake_idle)
+    monkeypatch.setattr(gemini_web_tools, "_require_task_mode", fake_require)
+    monkeypatch.setattr(gemini_web_tools, "_send_and_wait_with_self_heal", fake_send_wait)
+
+    blocks2, err2 = await disp.call(
+        "gemini_web_agents",
+        {
+            "Action": "followup",
+            "ChatId": "existing123",
+            "Prompt": "continue",
+            "TaskMode": True,
+            "TimeoutSec": 480,
+        },
+    )
+    assert not err2, blocks2
+    assert req_calls == [("https://gemini.google.com/u/1/app/existing123", True)]
+    assert "followup-ok" in blocks2[0]["text"]

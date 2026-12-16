@@ -110,10 +110,21 @@ _STOP_SELECTORS = (
     'button[aria-label*="Stop"]',
     'button[aria-label*="停止"]',
 )
+_TASK_REPLY_SUBSELECTORS = (
+    ".markdown",
+    "message-content",
+    "model-response-content",
+    "spark-waiting-for-user-banner",
+    ".model-response-text",
+)
 _RESPONSE_SELECTORS = (
     "model-response .markdown",
     "model-response message-content",
+    "model-response model-response-content",
+    "model-response spark-waiting-for-user-banner",
     "message-content",
+    "model-response-content",
+    "spark-waiting-for-user-banner",
     ".model-response-text",
 )
 _RISK_MARKERS = (
@@ -197,12 +208,14 @@ def _validate_tasks(raw_tasks: object) -> list[dict[str, Any]]:
                     raise ToolError(f"Tasks[{idx}].Files missing file: {p}")
                 clean_files.append(p)
         use_mcp = item.get("UseMcp")
+        task_mode = item.get("TaskMode")
         validated.append(
             {
                 "Role": role,
                 "Prompt": prompt.strip(),
                 "Files": clean_files,
                 "UseMcp": bool(use_mcp) if use_mcp is not None else None,
+                "TaskMode": bool(task_mode) if task_mode is not None else None,
             }
         )
     return validated
@@ -282,6 +295,31 @@ async def _find_first_visible(page: Page, selectors: tuple[str, ...], timeout_ms
 
 
 async def _extract_last_response(page: Page) -> tuple[int, str]:
+    mr_loc = page.locator("model-response")
+    try:
+        mr_count = await mr_loc.count()
+    except Exception:
+        mr_count = 0
+    if mr_count > 0 and hasattr(mr_loc, "nth"):
+        last_mr = mr_loc.nth(mr_count - 1)
+        if hasattr(last_mr, "locator"):
+            for sub_sel in _TASK_REPLY_SUBSELECTORS:
+                sub = last_mr.locator(sub_sel)
+                try:
+                    sub_cnt = await sub.count()
+                except Exception:
+                    continue
+                if sub_cnt > 0:
+                    try:
+                        txt = (await sub.nth(sub_cnt - 1).inner_text(timeout=3000)).strip()
+                    except Exception:
+                        txt = ""
+                    if txt:
+                        return mr_count, txt
+            # Never fall back to an earlier turn's markdown when the latest model-response is still empty.
+            return mr_count, ""
+
+    first_empty_count = 0
     for sel in _RESPONSE_SELECTORS:
         loc = page.locator(sel)
         try:
@@ -289,12 +327,15 @@ async def _extract_last_response(page: Page) -> tuple[int, str]:
         except Exception:
             continue
         if count > 0:
+            if not first_empty_count:
+                first_empty_count = count
             try:
                 txt = (await loc.nth(count - 1).inner_text(timeout=3000)).strip()
             except Exception:
                 txt = ""
-            return count, txt
-    return 0, ""
+            if txt:
+                return max(count, mr_count), txt
+    return max(first_empty_count, mr_count), ""
 
 
 async def _is_generating(page: Page) -> bool:
@@ -325,7 +366,7 @@ async def _is_empty_response_still_thinking(page: Page) -> bool:
                 const mrs = document.querySelectorAll('model-response');
                 if (!mrs.length) return true;
                 const last = mrs[mrs.length - 1];
-                const activeSel = 'mat-progress-spinner, .thinking-indicator, [aria-label*="Thinking"], [aria-label*="思考"], model-thoughts, [class*="thinking"], [class*="loading"], [class*="pending"]';
+                const activeSel = 'mat-progress-spinner, thinking-dots-animation, .thinking-indicator, [aria-label*="Thinking"], [aria-label*="思考"], model-thoughts, [class*="thinking"], [class*="loading"], [class*="pending"]';
                 for (const el of last.querySelectorAll(activeSel)) {
                     const r = el.getBoundingClientRect();
                     const st = window.getComputedStyle(el);
@@ -333,7 +374,7 @@ async def _is_empty_response_still_thinking(page: Page) -> bool:
                         return true;
                     }
                 }
-                return /thinking|正在思考|思考中/i.test(last.innerText || '');
+                return /thinking|正在深入思考|正在思考|思考中/i.test(last.innerText || '');
             }"""
         )
         return bool(val) if isinstance(val, bool) else True
@@ -384,7 +425,7 @@ async def _read_chat_context_text(page: Page) -> str:
     try:
         val = await page.evaluate(
             """() => {
-                const nodes = document.querySelectorAll('user-query, model-response, message-content');
+                const nodes = document.querySelectorAll('user-query, model-response, message-content, model-response-content');
                 if (!nodes.length) return '';
                 return Array.from(nodes).slice(-6).map(n => n.innerText || '').join('\\n').slice(-4000);
             }"""
@@ -425,7 +466,7 @@ async def _wait_idle_before_send(page: Page, timeout_s: float = 45.0) -> bool:
                         if (!last.querySelector('.response-footer.complete')) {
                             return { stuck: false, len: (last.innerText || '').length };
                         }
-                        const activeSel = 'mat-progress-spinner, .thinking-indicator, [aria-label*="Thinking"], [aria-label*="思考"], model-thoughts, [class*="thinking"], [class*="loading"], [class*="pending"]';
+                        const activeSel = 'mat-progress-spinner, thinking-dots-animation, .thinking-indicator, [aria-label*="Thinking"], [aria-label*="思考"], model-thoughts, [class*="thinking"], [class*="loading"], [class*="pending"]';
                         for (const el of last.querySelectorAll(activeSel)) {
                             const r = el.getBoundingClientRect();
                             const st = window.getComputedStyle(el);
@@ -531,8 +572,43 @@ async def _activate_mcp_connector(page: Page, box: Any) -> bool:
     return False
 
 
+async def _is_existing_task_chat(page: Page, *, wait_s: float = 0.0) -> bool:
+    """Return True if *page* is already inside an active Task (remy) chat thread."""
+    url = getattr(page, "url", None)
+    if not isinstance(url, str) or not _extract_chat_id(url):
+        return False
+    deadline = time.monotonic() + max(0.0, wait_s)
+    while True:
+        try:
+            remy_cnt = await page.locator("chat-window.is-remy-mode").count()
+            if remy_cnt > 0:
+                return True
+        except Exception:
+            pass
+        try:
+            state = await page.evaluate(
+                """() => ({
+                    isRemy: Boolean(document.querySelector('chat-window.is-remy-mode')),
+                    hasWindow: Boolean(document.querySelector('chat-window')),
+                    hasMsgs: Boolean(document.querySelector('model-response, user-query'))
+                })"""
+            )
+            if isinstance(state, dict):
+                if state.get("isRemy"):
+                    return True
+                if state.get("hasWindow") and state.get("hasMsgs"):
+                    return False
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.25)
+
+
 async def _require_task_mode(page: Page, *, select: bool) -> None:
-    """Only a selected, visible Task tab authorizes a new chat. Never infer from prompt text."""
+    """Only a selected, visible Task tab (or active is-remy-mode Task chat) authorizes sending."""
+    if await _is_existing_task_chat(page, wait_s=3.0 if select else 0.0):
+        return
     try:
         label = re.compile(r"^(?:任务|任務|Tasks?)$", re.I)
         tab = page.get_by_role("tab", name=label).or_(
@@ -553,7 +629,7 @@ async def _require_task_mode(page: Page, *, select: bool) -> None:
 
 async def _send_prompt_on_page(
     page: Page, prompt: str, files: list[str] | None, *, enable_mcp: bool = True,
-    new_chat: bool = False,
+    new_chat: bool = False, task_mode: bool | None = None,
 ) -> tuple[int, str]:
     if hasattr(page, "bring_to_front"):
         try:
@@ -561,7 +637,7 @@ async def _send_prompt_on_page(
         except Exception:
             pass
     _raise_if_issue(await _page_state_issue(page))
-    require_task = new_chat or not _extract_chat_id(page.url)
+    require_task = (new_chat or not _extract_chat_id(page.url)) if task_mode is None else bool(task_mode)
     if require_task:
         await _require_task_mode(page, select=True)
     prev_count, prev_text = await _extract_last_response(page)
@@ -1160,8 +1236,11 @@ async def _send_and_wait_with_self_heal(
     *,
     enable_mcp: bool = True,
     new_chat: bool = False,
+    task_mode: bool | None = None,
 ) -> str:
-    prev_count, prev_text = await _send_prompt_on_page(page, prompt, files, enable_mcp=enable_mcp, new_chat=new_chat)
+    prev_count, prev_text = await _send_prompt_on_page(
+        page, prompt, files, enable_mcp=enable_mcp, new_chat=new_chat, task_mode=task_mode
+    )
     try:
         return await _wait_response_stable(page, prev_count, prev_text, timeout_s)
     except _AccountRiskError:
@@ -1191,6 +1270,7 @@ async def send_and_collect_on_chat(
     auto_rename: bool = True,
     delete_after: bool = False,
     enable_mcp: bool = True,
+    task_mode: bool | None = None,
     mark_as_main: bool = False,
     close_extra_tabs: bool = False,
     cdp_url: str = browser_tools.DEFAULT_CDP_URL,
@@ -1224,7 +1304,13 @@ async def send_and_collect_on_chat(
                     await asyncio.sleep(0.8)
 
                 reply = await _send_and_wait_with_self_heal(
-                    page, prompt.strip(), files or [], timeout_s, enable_mcp=enable_mcp, new_chat=not chat_id
+                    page,
+                    prompt.strip(),
+                    files or [],
+                    timeout_s,
+                    enable_mcp=enable_mcp,
+                    new_chat=not chat_id,
+                    task_mode=task_mode,
                 )
 
                 final_cid = await _wait_chat_id(page, timeout_s=3.5) or chat_id or ""
@@ -1429,19 +1515,21 @@ async def enqueue_and_flush_main_chat(
 async def _handle_run_parallel(args: dict, cdp_url: str, launch_edge: bool) -> list[dict]:
     tasks = _validate_tasks(args.get("Tasks"))
     timeout_s = opt_int(args, "TimeoutSec", 180) or 180
-    if not 20 <= timeout_s <= 300:
-        raise ToolError("TimeoutSec must be between 20 and 300")
+    if not 20 <= timeout_s <= 600:
+        raise ToolError("TimeoutSec must be between 20 and 600")
     close_after = opt_bool(args, "CloseAfter", True)
     cleanup_extra_tabs = opt_bool(args, "CleanupExtraTabs", False)
     auto_rename = opt_bool(args, "AutoRename", True)
     delete_after = opt_bool(args, "DeleteAfter", False)
     default_use_mcp = opt_bool(args, "EnableMcp", True)
+    default_task_mode = opt_bool(args, "TaskMode", False) if args.get("TaskMode") is not None else None
     parent_session = str(args.get("ParentSession") or "GWB").strip() or "GWB"
 
     # Single-task calls reuse the persistent single worker tab via SPA switching instead of opening/closing a tab.
     if len(tasks) == 1:
         task0 = tasks[0]
         use_mcp = default_use_mcp if task0.get("UseMcp") is None else bool(task0["UseMcp"])
+        use_task_mode = default_task_mode if task0.get("TaskMode") is None else bool(task0["TaskMode"])
         res = await send_and_collect_on_chat(
             task0["Prompt"],
             chat_id=None,
@@ -1452,6 +1540,7 @@ async def _handle_run_parallel(args: dict, cdp_url: str, launch_edge: bool) -> l
             auto_rename=auto_rename,
             delete_after=delete_after,
             enable_mcp=use_mcp,
+            task_mode=use_task_mode,
             close_extra_tabs=cleanup_extra_tabs,
             cdp_url=cdp_url,
             launch_edge=launch_edge,
@@ -1488,8 +1577,14 @@ async def _handle_run_parallel(args: dict, cdp_url: str, launch_edge: bool) -> l
                     await _safe_goto(page, GEMINI_APP_URL, timeout_ms=30000)
                     await asyncio.sleep(1.5)
                     use_mcp = default_use_mcp if task.get("UseMcp") is None else bool(task["UseMcp"])
+                    use_task_mode = default_task_mode if task.get("TaskMode") is None else bool(task["TaskMode"])
                     prev_count, prev_text = await _send_prompt_on_page(
-                        page, task["Prompt"], task["Files"], enable_mcp=use_mcp, new_chat=True
+                        page,
+                        task["Prompt"],
+                        task["Files"],
+                        enable_mcp=use_mcp,
+                        new_chat=True,
+                        task_mode=use_task_mode,
                     )
                     pending.append((task, page, prev_count, prev_text))
 
@@ -1557,10 +1652,11 @@ async def _handle_followup(args: dict, cdp_url: str, launch_edge: bool) -> list[
     if not isinstance(prompt, str) or not prompt.strip():
         raise ToolError("Prompt is required for Action=followup")
     timeout_s = opt_int(args, "TimeoutSec", 180) or 180
-    if not 20 <= timeout_s <= 300:
-        raise ToolError("TimeoutSec must be between 20 and 300")
+    if not 20 <= timeout_s <= 600:
+        raise ToolError("TimeoutSec must be between 20 and 600")
     cleanup_extra_tabs = opt_bool(args, "CleanupExtraTabs", False)
     enable_mcp = opt_bool(args, "EnableMcp", True)
+    task_mode = opt_bool(args, "TaskMode", False) if args.get("TaskMode") is not None else None
 
     files = args.get("Files")
     clean_files: list[str] = []
@@ -1597,7 +1693,7 @@ async def _handle_followup(args: dict, cdp_url: str, launch_edge: bool) -> list[
                 if not await _wait_idle_before_send(page):
                     raise ToolError("Target Gemini chat is still generating after waiting 45s")
                 reply = await _send_and_wait_with_self_heal(
-                    page, prompt.strip(), clean_files, timeout_s, enable_mcp=enable_mcp
+                    page, prompt.strip(), clean_files, timeout_s, enable_mcp=enable_mcp, task_mode=task_mode
                 )
                 cur_cid = _extract_chat_id(page.url) or chat_id or "unknown"
                 return [text(f"### [ChatId: {cur_cid} | {page.url}]\n{reply}")]
