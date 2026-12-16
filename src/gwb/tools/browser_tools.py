@@ -74,38 +74,101 @@ class _LoopAwareLock:
 
 
 EDGE_EXE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-CDP_PAGE_LOCK = _LoopAwareLock()
+_LEGACY_9222_PROFILE_DIR = r"D:\gemini\edge_test_profile"
+_ALPHA_9223_PROFILE_DIR = r"D:\gemini\edge_alpha_9223_profile"
+
+
+def _cdp_port(cdp_url: str = DEFAULT_CDP_URL) -> int:
+    raw = str(cdp_url or "").strip()
+    if not raw:
+        return 9222
+    if raw.isdigit():
+        return int(raw)
+    target = raw if "://" in raw else f"http://{raw}"
+    try:
+        parsed = urlparse(target)
+        return parsed.port or 9222
+    except ValueError:
+        return 9222
+
+
+def _profile_dir_for_port(port: int) -> str:
+    """Return the isolated Edge user-data directory for *port*."""
+    if port == 9222:
+        if Path(_LEGACY_9222_PROFILE_DIR).exists():
+            return _LEGACY_9222_PROFILE_DIR
+        return _default_profile_dir()
+    if port == 9223:
+        return _ALPHA_9223_PROFILE_DIR
+    return str(Path(_default_profile_dir()).parent / f"edge_profile_{port}")
+
+
+_CDP_PORT_LOCKS: dict[int, _LoopAwareLock] = {}
+
+
+def cdp_lock_for(cdp_url: str = DEFAULT_CDP_URL) -> _LoopAwareLock:
+    """Return the per-port _LoopAwareLock for *cdp_url* (defaults to port 9222)."""
+    port = _cdp_port(cdp_url)
+    lock = _CDP_PORT_LOCKS.get(port)
+    if lock is None:
+        lock = _LoopAwareLock()
+        _CDP_PORT_LOCKS[port] = lock
+    return lock
+
+
+CDP_PAGE_LOCK = cdp_lock_for(DEFAULT_CDP_URL)
 CDP_LEASE_DEFAULT_S = 60.0
 CDP_LEASE_MAX_S = 300.0
 _CDP_TOUCH_RE = re.compile(
-    r"(?:127\.0\.0\.1|localhost):9222|--remote-debugging-port\s*=\s*9222|connect_over_cdp",
+    r"(?:127\.0\.0\.1|localhost):(92\d\d)(?!\d)|--remote-debugging-port\s*=\s*(92\d\d)(?!\d)|connect_over_cdp",
     re.IGNORECASE,
 )
-_CDP_LEASE: dict[str, Any] | None = None
-_CDP_WAITERS: list[dict[str, Any]] = []
+_CDP_LEASES: dict[int, dict[str, Any] | None] = {}
+_CDP_WAITERS_BY_PORT: dict[int, list[dict[str, Any]]] = {}
+
+
+def cdp_ports_touched(text_val: str) -> list[int]:
+    """Extract sorted unique 92xx CDP ports targeted by *text_val* (falls back to [9222] on bare connect_over_cdp)."""
+    if not text_val:
+        return []
+    ports: set[int] = set()
+    matched = False
+    for match in _CDP_TOUCH_RE.finditer(text_val):
+        matched = True
+        raw_port = match.group(1) or match.group(2)
+        if raw_port:
+            ports.add(int(raw_port))
+    if ports:
+        return sorted(ports)
+    return [9222] if matched else []
 
 
 def command_touches_cdp(text_val: str) -> bool:
-    """True when *text_val* directly targets the shared Edge CDP port (9222)."""
+    """True when *text_val* directly targets an Edge CDP port (92xx)."""
     return bool(text_val and _CDP_TOUCH_RE.search(text_val))
 
 
-def cdp_queue_status() -> dict[str, Any]:
-    """Return current FIFO CDP queue state (lock, active lease, waiters)."""
+def cdp_queue_status(cdp_url: str = DEFAULT_CDP_URL) -> dict[str, Any]:
+    """Return current FIFO CDP queue state (lock, active lease, waiters) for *cdp_url*'s port."""
+    port = _cdp_port(cdp_url)
+    cur_lease = _CDP_LEASES.get(port)
+    waiters = _CDP_WAITERS_BY_PORT.get(port, [])
     lease = None
-    if _CDP_LEASE is not None:
+    if cur_lease is not None:
         lease = {
-            "ticket": _CDP_LEASE["ticket"],
-            "owner": _CDP_LEASE["owner"],
-            "acquiredAt": _CDP_LEASE["acquiredAt"],
-            "expiresAt": _CDP_LEASE["expiresAt"],
+            "ticket": cur_lease["ticket"],
+            "owner": cur_lease["owner"],
+            "port": port,
+            "acquiredAt": cur_lease["acquiredAt"],
+            "expiresAt": cur_lease["expiresAt"],
         }
     return {
         "ok": True,
-        "locked": CDP_PAGE_LOCK.locked(),
+        "port": port,
+        "locked": cdp_lock_for(cdp_url).locked(),
         "lease": lease,
-        "waiting": len(_CDP_WAITERS),
-        "waiters": list(_CDP_WAITERS),
+        "waiting": len(waiters),
+        "waiters": list(waiters),
     }
 
 
@@ -113,28 +176,36 @@ async def acquire_cdp_lease(
     owner: str = "external",
     ttl_s: float = CDP_LEASE_DEFAULT_S,
     wait_timeout_s: float = 120.0,
+    cdp_url: str = DEFAULT_CDP_URL,
 ) -> dict[str, Any]:
-    """Queue on CDP_PAGE_LOCK in FIFO order and hold an auto-expiring lease ticket."""
-    global _CDP_LEASE
+    """Queue on *cdp_url*'s per-port lock in FIFO order and hold an auto-expiring lease ticket."""
+    port = _cdp_port(cdp_url)
+    lock = cdp_lock_for(cdp_url)
+    waiters = _CDP_WAITERS_BY_PORT.setdefault(port, [])
     clean_owner = (str(owner or "external").strip() or "external")[:80]
     ttl = max(0.05, min(CDP_LEASE_MAX_S, float(ttl_s)))
     wait_s = max(0.05, min(300.0, float(wait_timeout_s)))
     ticket = f"cdp_{uuid.uuid4().hex[:12]}"
-    waiter_info = {"ticket": ticket, "owner": clean_owner, "enqueuedAt": round(time.time(), 3)}
-    _CDP_WAITERS.append(waiter_info)
+    waiter_info = {
+        "ticket": ticket,
+        "owner": clean_owner,
+        "port": port,
+        "enqueuedAt": round(time.time(), 3),
+    }
+    waiters.append(waiter_info)
     acquired = asyncio.Event()
     release_ev = asyncio.Event()
 
     async def _hold() -> None:
-        global _CDP_LEASE
         try:
-            async with CDP_PAGE_LOCK:
-                if waiter_info in _CDP_WAITERS:
-                    _CDP_WAITERS.remove(waiter_info)
+            async with lock:
+                if waiter_info in waiters:
+                    waiters.remove(waiter_info)
                 now = time.time()
-                _CDP_LEASE = {
+                _CDP_LEASES[port] = {
                     "ticket": ticket,
                     "owner": clean_owner,
+                    "port": port,
                     "acquiredAt": round(now, 3),
                     "expiresAt": round(now + ttl, 3),
                     "_release_ev": release_ev,
@@ -146,11 +217,12 @@ async def acquire_cdp_lease(
                 except asyncio.TimeoutError:
                     pass
                 finally:
-                    if _CDP_LEASE is not None and _CDP_LEASE.get("ticket") == ticket:
-                        _CDP_LEASE = None
+                    cur = _CDP_LEASES.get(port)
+                    if cur is not None and cur.get("ticket") == ticket:
+                        _CDP_LEASES[port] = None
         finally:
-            if waiter_info in _CDP_WAITERS:
-                _CDP_WAITERS.remove(waiter_info)
+            if waiter_info in waiters:
+                waiters.remove(waiter_info)
 
     holder = asyncio.create_task(_hold())
     try:
@@ -162,21 +234,30 @@ async def acquire_cdp_lease(
         except (asyncio.CancelledError, Exception):
             pass
         raise TimeoutError("cdp_queue_timeout") from exc
-    lease_now = _CDP_LEASE or {}
+    lease_now = _CDP_LEASES.get(port) or {}
     return {
         "ok": True,
         "ticket": ticket,
         "owner": clean_owner,
+        "port": port,
         "ttlSec": ttl,
         "expiresAt": lease_now.get("expiresAt"),
     }
 
 
-async def release_cdp_lease(ticket: str) -> dict[str, Any]:
+async def release_cdp_lease(ticket: str, cdp_url: str | None = None) -> dict[str, Any]:
     """Release an active CDP lease early so the next queued waiter proceeds immediately."""
     tid = str(ticket or "").strip()
-    cur = _CDP_LEASE
-    if cur is None or not tid or cur.get("ticket") != tid:
+    if not tid:
+        return {"ok": True, "released": False, "reason": "not_found_or_expired"}
+    ports = [_cdp_port(cdp_url)] if cdp_url is not None else list(_CDP_LEASES.keys())
+    cur: dict[str, Any] | None = None
+    for port in ports:
+        cand = _CDP_LEASES.get(port)
+        if cand is not None and cand.get("ticket") == tid:
+            cur = cand
+            break
+    if cur is None:
         return {"ok": True, "released": False, "reason": "not_found_or_expired"}
     cur["_release_ev"].set()
     holder = cur.get("_holder_task")
@@ -185,7 +266,7 @@ async def release_cdp_lease(ticket: str) -> dict[str, Any]:
             await asyncio.wait_for(holder, timeout=2.0)
         except Exception:
             pass
-    return {"ok": True, "released": True, "ticket": tid}
+    return {"ok": True, "released": True, "ticket": tid, "port": cur.get("port")}
 
 _CAPTCHA_MARKERS = (
     "recaptcha",
@@ -252,11 +333,6 @@ async def _check_captcha(page: Page) -> str | None:
     except Exception:
         return None
     return _detect_captcha_text(title, url, body_text or "")
-
-
-def _cdp_port(cdp_url: str) -> int:
-    parsed = urlparse(cdp_url)
-    return parsed.port or 9222
 
 
 _GEMINI_CHAT_URL_RE = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/[a-zA-Z0-9_-]{8,}", re.IGNORECASE)
@@ -361,6 +437,7 @@ def _evict_hung_zombie_pages(cdp_url: str) -> list[str]:
 
 
 async def _connect_cdp(playwright: Any, cdp_url: str, launch_edge: bool):
+    port = _cdp_port(cdp_url)
     try:
         return await playwright.chromium.connect_over_cdp(cdp_url, timeout=15000)
     except Exception as first_exc:
@@ -375,13 +452,12 @@ async def _connect_cdp(playwright: Any, cdp_url: str, launch_edge: bool):
                     first_exc = retry_exc
         if not launch_edge:
             raise ToolError(
-                f"无法连接隔离 Edge ({cdp_url})：请先以 --remote-debugging-port=9222 启动隔离 Edge，"
+                f"无法连接隔离 Edge ({cdp_url})：请先以 --remote-debugging-port={port} 启动隔离 Edge，"
                 "或传 LaunchEdge=true。详情: " + str(first_exc)
             ) from first_exc
     if not Path(EDGE_EXE).is_file():
         raise ToolError(f"未找到 Edge 可执行文件: {EDGE_EXE}")
-    port = _cdp_port(cdp_url)
-    profile_dir = _default_profile_dir()
+    profile_dir = _profile_dir_for_port(port)
     Path(profile_dir).mkdir(parents=True, exist_ok=True)
     subprocess.Popen(
         [
@@ -707,7 +783,7 @@ async def _handle_browser_inspect(ctx: AppContext, args: dict) -> list[dict]:
     if isinstance(url, str) and url.strip() and ctx.config.emergency_readonly:
         raise ToolError("emergency read-only mode is active")
 
-    async with CDP_PAGE_LOCK:
+    async with cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await _connect_cdp(p, cdp_url, launch_edge)
             try:
@@ -748,7 +824,7 @@ async def _handle_browser_act(ctx: AppContext, args: dict) -> list[dict]:
     launch_edge = opt_bool(args, "LaunchEdge", False)
     capture_after = opt_bool(args, "CaptureAfter", True)
 
-    async with CDP_PAGE_LOCK:
+    async with cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await _connect_cdp(p, cdp_url, launch_edge)
             try:

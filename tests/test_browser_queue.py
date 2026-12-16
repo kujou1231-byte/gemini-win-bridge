@@ -426,3 +426,403 @@ async def test_non_gemini_tabs_never_closed_or_hijacked(monkeypatch):
     assert flow_pg.closed is False and nb_pg.closed is False
 
 
+async def test_per_port_cdp_locks_and_leases_are_isolated():
+    lock_9222 = browser_tools.cdp_lock_for("http://127.0.0.1:9222")
+    lock_9223 = browser_tools.cdp_lock_for("http://127.0.0.1:9223")
+    assert lock_9222 is browser_tools.CDP_PAGE_LOCK
+    assert lock_9223 is not lock_9222
+
+    # Concurrent acquisition on 9222 and 9223 must not block each other.
+    l_9222 = await browser_tools.acquire_cdp_lease(
+        owner="douyin-9222", ttl_s=10.0, wait_timeout_s=1.0, cdp_url="http://127.0.0.1:9222"
+    )
+    l_9223 = await browser_tools.acquire_cdp_lease(
+        owner="alpha-9223", ttl_s=10.0, wait_timeout_s=0.3, cdp_url="http://127.0.0.1:9223"
+    )
+    try:
+        assert lock_9222.locked() is True
+        assert lock_9223.locked() is True
+        st_9222 = browser_tools.cdp_queue_status("http://127.0.0.1:9222")
+        st_9223 = browser_tools.cdp_queue_status("http://127.0.0.1:9223")
+        assert st_9222["lease"]["owner"] == "douyin-9222"
+        assert st_9223["lease"]["owner"] == "alpha-9223"
+
+        # Passing mismatched cdp_url must not release the other port's ticket.
+        mismatch = await browser_tools.release_cdp_lease(l_9223["ticket"], cdp_url="http://127.0.0.1:9222")
+        assert mismatch["released"] is False
+        assert lock_9223.locked() is True
+    finally:
+        rel_9222 = await browser_tools.release_cdp_lease(l_9222["ticket"])
+        rel_9223 = await browser_tools.release_cdp_lease(l_9223["ticket"])
+        assert rel_9222["released"] is True
+        assert rel_9223["released"] is True
+    assert lock_9222.locked() is False
+    assert lock_9223.locked() is False
+
+
+async def test_profile_dir_for_port_isolation(monkeypatch):
+    from gwb.tools.dispatcher import ToolError
+
+    p_9223 = browser_tools._profile_dir_for_port(9223)
+    assert p_9223 == r"D:\gemini\edge_alpha_9223_profile"
+
+    p_9222 = browser_tools._profile_dir_for_port(9222)
+    assert p_9222 != p_9223
+
+    orig_exists = Path.exists
+
+    def fake_exists(self: Path) -> bool:
+        if os.path.normcase(str(self)) == os.path.normcase(r"D:\gemini\edge_test_profile"):
+            return False
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", fake_exists)
+    assert browser_tools._profile_dir_for_port(9222) == browser_tools._default_profile_dir()
+
+    p_9224 = browser_tools._profile_dir_for_port(9224)
+    assert p_9224 == str(Path(browser_tools._default_profile_dir()).parent / "edge_profile_9224")
+    assert len({p_9223, browser_tools._default_profile_dir(), p_9224}) == 3
+
+    class FailChromium:
+        async def connect_over_cdp(self, _url, timeout=None):
+            raise ConnectionRefusedError("ECONNREFUSED")
+
+    class FailPW:
+        chromium = FailChromium()
+
+    monkeypatch.setattr(browser_tools, "_evict_hung_zombie_pages", lambda _u: [])
+    with pytest.raises(ToolError, match="--remote-debugging-port=9223"):
+        await browser_tools._connect_cdp(FailPW(), "http://127.0.0.1:9223", False)
+
+
+async def test_cdp_ports_touched_and_per_port_command_locking(tmp_path: Path, monkeypatch):
+    assert browser_tools.cdp_ports_touched("curl http://127.0.0.1:9222/json/list") == [9222]
+    assert browser_tools.cdp_ports_touched("curl http://127.0.0.1:9223/json/list") == [9223]
+    assert browser_tools.cdp_ports_touched("python a.py --url http://localhost:9223") == [9223]
+    assert browser_tools.cdp_ports_touched("msedge.exe --remote-debugging-port = 9223") == [9223]
+    assert browser_tools.cdp_ports_touched("python a.py connect_over_cdp") == [9222]
+    assert browser_tools.cdp_ports_touched("pw.chromium.connect_over_cdp('http://127.0.0.1:9223')") == [9223]
+    assert browser_tools.cdp_ports_touched(
+        "curl http://127.0.0.1:9223/json && curl http://localhost:9222/json"
+    ) == [9222, 9223]
+    assert browser_tools.cdp_ports_touched("echo hello world") == []
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ctx = _make_ctx([ws], tmp_path)
+    ctx.config.shell = "powershell"
+    started_cmds: list[str] = []
+
+    async def fake_start(_tasks, sid, cmd, shell, is_daemon, cwd, summary, extra_registry=None):
+        started_cmds.append(cmd)
+        return SimpleNamespace(
+            id="t-1",
+            status="done",
+            exit_code=0,
+            output="ok",
+            truncated=False,
+            daemon=is_daemon,
+            finished=1.0,
+        )
+
+    async def fake_wait(_task, _wait_ms):
+        return None
+
+    monkeypatch.setattr(command_tools.runner, "resolve_shell", lambda _s: "powershell")
+    monkeypatch.setattr(command_tools.runner, "start", fake_start)
+    monkeypatch.setattr(command_tools.runner, "wait", fake_wait)
+
+    lease_9222 = await browser_tools.acquire_cdp_lease(
+        owner="hold-9222", ttl_s=10.0, wait_timeout_s=2.0, cdp_url="http://127.0.0.1:9222"
+    )
+    try:
+        # 9223 command must not wait on 9222 lock.
+        blocks = await asyncio.wait_for(
+            command_tools._run_command(
+                ctx,
+                {
+                    "CommandLine": "Invoke-RestMethod http://127.0.0.1:9223/json/list",
+                    "toolSummary": "Check 9223 CDP",
+                },
+            ),
+            timeout=1.0,
+        )
+        assert json.loads(blocks[0]["text"])["status"] == "done"
+        assert len(started_cmds) == 1
+
+        # Multi-port command touching both 9222 and 9223 must wait until 9222 is released.
+        both_task = asyncio.create_task(
+            command_tools._run_command(
+                ctx,
+                {
+                    "CommandLine": "curl http://127.0.0.1:9222/json && curl http://127.0.0.1:9223/json",
+                    "toolSummary": "Check both CDP",
+                },
+            )
+        )
+        await asyncio.sleep(0.06)
+        assert len(started_cmds) == 1
+    finally:
+        await browser_tools.release_cdp_lease(lease_9222["ticket"])
+    await asyncio.wait_for(both_task, timeout=1.0)
+    assert len(started_cmds) == 2
+
+
+def test_http_cdp_queue_port_and_cdp_url_passthrough(tmp_path: Path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ctx = _make_ctx([ws], tmp_path)
+    app = build_http_app(ctx, ctx.config)
+    with TestClient(app) as client:
+        r_acq = client.post(
+            "/cdp-queue/acquire",
+            json={"owner": "alpha-9223", "ttlSec": 10, "port": 9223},
+        )
+        assert r_acq.status_code == 200
+        data = r_acq.json()
+        assert data["port"] == 9223
+        ticket = data["ticket"]
+
+        # 9222 stays unlocked while 9223 holds a lease.
+        assert client.get("/cdp-queue/status").json()["locked"] is False
+        st_9223 = client.get("/cdp-queue/status?port=9223").json()
+        assert st_9223["locked"] is True
+        assert st_9223["lease"]["ticket"] == ticket
+
+        # Ticket-only release works across ports.
+        r_rel = client.post("/cdp-queue/release", json={"ticket": ticket})
+        assert r_rel.status_code == 200
+        assert r_rel.json()["released"] is True
+        assert client.get("/cdp-queue/status?cdpUrl=http://127.0.0.1:9223").json()["locked"] is False
+
+
+async def test_gemini_web_tools_9223_not_blocked_by_9222_lock(monkeypatch):
+    from gwb.tools import gemini_web_tools as gwt
+
+    class FakePage:
+        url = "https://gemini.google.com/app"
+
+        async def title(self):
+            return "Gemini"
+
+    class FakeBrowser:
+        async def close(self):
+            return None
+
+    class FakePW:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(gwt, "async_playwright", lambda: FakePW())
+    monkeypatch.setattr(gwt.browser_tools, "_connect_cdp", lambda *_a: asyncio.sleep(0, result=FakeBrowser()))
+    monkeypatch.setattr(gwt.browser_tools, "_all_pages", lambda _b: [FakePage()])
+    monkeypatch.setattr(gwt.browser_tools, "_page_jpeg_b64", lambda _p: asyncio.sleep(0, result="aW1n"))
+    monkeypatch.setattr(gwt, "_page_state_issue", lambda _p: asyncio.sleep(0, result=None))
+    monkeypatch.setattr(gwt, "_find_first_visible", lambda *_a, **_k: asyncio.sleep(0, result=object()))
+
+    lease_9222 = await browser_tools.acquire_cdp_lease(
+        owner="hold-9222", ttl_s=10.0, wait_timeout_s=2.0, cdp_url="http://127.0.0.1:9222"
+    )
+    try:
+        blocks = await asyncio.wait_for(
+            gwt._handle_inspect("http://127.0.0.1:9223", False),
+            timeout=1.0,
+        )
+        assert "Target URL: https://gemini.google.com/app" in blocks[0]["text"]
+    finally:
+        await browser_tools.release_cdp_lease(lease_9222["ticket"])
+
+
+async def test_auto_continue_chat_cdp_registry_routing_and_sidebar_isolation(ws, tmp_path, monkeypatch):
+    from gwb.tools import gemini_mailbox as gm
+    from gwb.tools import gemini_web_tools as gwt
+
+    cfg_dir = tmp_path / "gwb_cfg"
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(cfg_dir))
+
+    # 1. Registry merges web_sessions.json and wake-jobs/*.json, preserving cdpUrl on metadata updates.
+    gm._upsert_session(
+        "douyin_chat_9222",
+        parent_session="Douyin",
+        role="Main",
+        title="【主对话】抖音项目",
+        url="https://gemini.google.com/app/douyin_chat_9222",
+        cdp_url="http://127.0.0.1:9222",
+    )
+    gm._upsert_session(
+        "douyin_chat_9222",
+        parent_session="Douyin",
+        role="Main",
+        title="【主对话】抖音项目",
+        url="https://gemini.google.com/app/douyin_chat_9222",
+    )
+    gm.bind_chat_cdp_url("alpha_chat_9223_sub", "http://127.0.0.1:9223")
+    wake_dir = cfg_dir / "wake-jobs"
+    wake_dir.mkdir(parents=True, exist_ok=True)
+    (wake_dir / "alpha-24h-watchdog.json").write_text(
+        json.dumps({"alphaChatId": "alpha_chat_9223", "cdpUrl": "http://127.0.0.1:9223"}),
+        encoding="utf-8",
+    )
+
+    reg = gm.chat_cdp_registry()
+    assert reg["douyin_chat_9222"] == "http://127.0.0.1:9222"
+    assert reg["alpha_chat_9223_sub"] == "http://127.0.0.1:9223"
+    assert reg["alpha_chat_9223"] == "http://127.0.0.1:9223"
+    assert gm.resolve_chat_cdp_url("alpha_chat_9223") == "http://127.0.0.1:9223"
+    assert gm.resolve_chat_cdp_url("unbound_chat") is None
+
+    # 2. trigger_auto_continue auto-routes alpha_chat_9223 to 9223, rejects mismatch,
+    #    and on 9222 sidebar scan skips 9223 chats without switching into them!
+    class FakePage:
+        def __init__(self, url: str):
+            self.url = url
+            self.visited: list[str] = []
+
+        async def evaluate(self, _expr: str):
+            return True
+
+        async def reload(self, **_kwargs):
+            return None
+
+        async def goto(self, url: str, **_kwargs):
+            self.visited.append(url)
+            self.url = url
+
+    class FakeBrowser:
+        def __init__(self, pages):
+            self._pages = pages
+
+        async def close(self):
+            return None
+
+    class FakePW:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    page_9222 = FakePage("https://gemini.google.com/app/douyin_chat_9222")
+    page_9223 = FakePage("https://gemini.google.com/app/alpha_chat_9223")
+    connect_calls: list[str] = []
+    switched_cids: list[str] = []
+    flushed: list[tuple[str, str]] = []
+
+    async def fake_connect(_p, cdp_url, _launch):
+        connect_calls.append(cdp_url)
+        return FakeBrowser([page_9223 if ":9223" in cdp_url else page_9222])
+
+    async def fake_switch(pg, cid):
+        if cid:
+            switched_cids.append(cid)
+            pg.url = f"https://gemini.google.com/app/{cid}"
+
+    async def fake_sidebar(_pg, limit=12):
+        # Shared Google sidebar has 9223 Alpha chat at the very top!
+        return [
+            {"chatId": "alpha_chat_9223", "title": "Alpha Mining"},
+            {"chatId": "douyin_chat_9222", "title": "抖音剪辑"},
+        ]
+
+    replies = {
+        "alpha_chat_9223": "Alpha 本轮配额已耗尽，请继续。",
+        "douyin_chat_9222": "抖音剪辑步骤未完成，请回复继续。",
+    }
+
+    async def fake_extract(pg):
+        cid = gwt._extract_chat_id(pg.url) or ""
+        return (1, replies.get(cid, ""))
+
+    async def fake_flush(chat_id, sender, body, **kwargs):
+        flushed.append((chat_id, kwargs.get("cdp_url", "")))
+        return {"chatId": chat_id, "coalescedCount": 1}
+
+    async def fast_sleep(_s, result=None):
+        return result
+
+    async def _ret_true(*_a, **_k):
+        return True
+
+    async def _ret_false(*_a, **_k):
+        return False
+
+    monkeypatch.setattr(gwt, "async_playwright", lambda: FakePW())
+    monkeypatch.setattr(gwt.browser_tools, "_connect_cdp", fake_connect)
+    monkeypatch.setattr(gwt.browser_tools, "_all_pages", lambda b: b._pages)
+    monkeypatch.setattr(gwt, "_switch_chat_spa", fake_switch)
+    monkeypatch.setattr(gwt, "_read_sidebar_chats", fake_sidebar)
+    monkeypatch.setattr(gwt, "_wait_idle_before_send", _ret_true)
+    monkeypatch.setattr(gwt, "_chat_uses_gwb_connector", _ret_true)
+    monkeypatch.setattr(gwt, "_has_pending_permission_prompt", _ret_false)
+    monkeypatch.setattr(gwt, "_is_generating", _ret_false)
+    monkeypatch.setattr(gwt, "_is_page_busy_streaming", _ret_false)
+    monkeypatch.setattr(gwt, "_extract_last_response", fake_extract)
+    monkeypatch.setattr(gwt, "enqueue_and_flush_main_chat", fake_flush)
+    monkeypatch.setattr(gwt.asyncio, "sleep", fast_sleep)
+    gwt._AUTO_CONTINUED_REPLY_HASH.clear()
+
+    ctx = _make_ctx([ws], tmp_path)
+
+    # (a) Unspecified cdp_url + explicit alpha_chat_9223 auto-routes to 9223.
+    res_auto = await gwt.trigger_auto_continue(
+        ctx, chat_id="alpha_chat_9223", delay_s=0, require_incomplete_reply=False
+    )
+    assert res_auto["sent"] is True
+    assert connect_calls == ["http://127.0.0.1:9223"]
+    assert flushed == [("alpha_chat_9223", "http://127.0.0.1:9223")]
+
+    # (b) Explicit mismatched cdp_url=9222 for alpha_chat_9223 must skip safely without touching 9222.
+    connect_calls.clear()
+    flushed.clear()
+    res_mismatch = await gwt.trigger_auto_continue(
+        ctx,
+        chat_id="alpha_chat_9223",
+        delay_s=0,
+        require_incomplete_reply=False,
+        cdp_url="http://127.0.0.1:9222",
+    )
+    assert res_mismatch["skipped"] == "cdp_port_mismatch"
+    assert connect_calls == []
+
+    # (c) Sidebar scan on 9222 skips alpha_chat_9223 even though it sits at top of shared sidebar.
+    switched_cids.clear()
+    gwt._AUTO_CONTINUED_REPLY_HASH.clear()
+    res_scan_9222 = await gwt.trigger_auto_continue(
+        ctx,
+        delay_s=0,
+        require_incomplete_reply=True,
+        cdp_url="http://127.0.0.1:9222",
+    )
+    assert res_scan_9222["sent"] is True
+    assert res_scan_9222["chatId"] == "douyin_chat_9222"
+    assert "alpha_chat_9223" not in switched_cids
+    assert flushed == [("douyin_chat_9222", "http://127.0.0.1:9222")]
+
+    # 3. Dispatcher records per-bucket CdpUrl and passes it to trigger_auto_continue.
+    async def dummy(_ctx, _args):
+        return [text("ok")]
+
+    disp = Dispatcher(ctx, {"gemini_web_agents": dummy, "read_file": dummy})
+    seen_disp: list[dict] = []
+
+    async def fake_disp_auto(_ctx, *, delay_s=0.0, **kw):
+        seen_disp.append(dict(kw))
+        return {"ok": True, "sent": True, "chatId": "alpha_chat_9223"}
+
+    disp._auto_continue_fn = fake_disp_auto
+    await disp.call(
+        "gemini_web_agents",
+        {"Action": "followup", "ChatId": "alpha_chat_9223", "CdpUrl": "http://127.0.0.1:9223", "Path": str(ws / "a.py")},
+    )
+    assert getattr(ctx, "_last_cdp_url", None) == "http://127.0.0.1:9223"
+    disp._schedule_auto_continue()
+    await disp._cur.task
+    assert seen_disp and seen_disp[0]["cdp_url"] == "http://127.0.0.1:9223"
+    assert seen_disp[0]["chat_id"] == "alpha_chat_9223"
+
+
+
+

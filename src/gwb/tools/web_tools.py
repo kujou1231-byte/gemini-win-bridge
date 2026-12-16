@@ -74,7 +74,7 @@ def _validate_target_url(ctx: AppContext, parsed) -> None:
     if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ToolError("Url must be a valid http:// or https:// URL")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    if port == 9222 or port == int(ctx.config.listen_port):
+    if 9222 <= port <= 9299 or port == int(ctx.config.listen_port):
         raise ToolError(f"web_fetch refuses internal control port {port}")
     if getattr(ctx.config, "connect", "local") != "local":
         host = parsed.hostname.strip().lower().strip("[]")

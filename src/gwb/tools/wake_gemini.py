@@ -145,17 +145,31 @@ async def _wait_page_ready(page: Any, gw: Any, timeout_s: float = 15.0) -> None:
         await asyncio.sleep(0.4)
 
 
+_LOCAL_CDP_URL_RE = re.compile(r"^http://(?:127\.0\.0\.1|localhost):92\d\d/?$", re.IGNORECASE)
+
+
+def _validate_local_cdp_url(cdp_url: str) -> int:
+    """Allow only local 92xx Edge CDP URLs and return the parsed port."""
+    cleaned = str(cdp_url or "").strip()
+    if not _LOCAL_CDP_URL_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Alpha requires local Edge CDP (http://127.0.0.1:92xx or http://localhost:92xx), got {cdp_url!r}"
+        )
+    return browser_tools._cdp_port(cleaned)
+
+
 async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg: dict) -> str:
     """Run Alpha Task-mode mining/advisory on persistent Task chat or temp Task tab."""
     gw = gemini_web_tools
-    if cdp_url != "http://127.0.0.1:9222":
-        raise ValueError("Alpha requires local Edge CDP 9222")
+    cdp_port = _validate_local_cdp_url(cdp_url)
     base = cfg["alphaBase"]
     if not re.fullmatch(r"https://gemini\.google\.com/u/\d+/app", base):
         raise ValueError("Alpha account route missing")
 
     persistent = bool(cfg.get("persistentTaskChat", False))
     chat_id = str(cfg.get("alphaChatId") or "").strip()
+    if chat_id:
+        gw.bind_chat_cdp_url(chat_id, cdp_url)
     enable_mcp = bool(cfg.get("enableMcp", False))
     files = [str(p) for p in (cfg.get("files") or []) if isinstance(p, str) and p.strip()]
     owner = gw._DRIVER_BUSY_TAB_NAME + ":" + str(int((time.time() + timeout + 120) * 1000))
@@ -197,7 +211,7 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
                     if not await gw._wait_idle_before_send(page):
                         raise RuntimeError("Alpha persistent chat is still generating")
                     use_new_chat = False
-                    print(f"Edge CDP 9222, persistent Task chat {chat_id}, mcp={enable_mcp}", flush=True)
+                    print(f"Edge CDP {cdp_port}, persistent Task chat {chat_id}, mcp={enable_mcp}", flush=True)
                 else:
                     # Old chat ID missing or not a Task thread -> recreate cleanly in Task mode.
                     if gw._extract_chat_id(page.url):
@@ -205,7 +219,7 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
                     await _set_tab_owner(page, owner, add_init=False)
                     await gw._require_task_mode(page, select=True)
                     use_new_chat = True
-                    print(f"Edge CDP 9222, persistent chat {chat_id} unavailable; recreated Task chat", flush=True)
+                    print(f"Edge CDP {cdp_port}, persistent chat {chat_id} unavailable; recreated Task chat", flush=True)
             else:
                 page = await (main.context if main else browser.contexts[0]).new_page()
                 created_page = True
@@ -215,11 +229,14 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
                 await gw._require_task_mode(page, select=True)
                 if gw._app_base_url(page.url) != base or gw._extract_chat_id(page.url):
                     raise RuntimeError("Unexpected account or chat before Alpha task")
-                print(f"Edge CDP 9222, route {base}, main matched: {bool(main)}", flush=True)
+                print(f"Edge CDP {cdp_port}, route {base}, main matched: {bool(main)}", flush=True)
 
             prev_count, prev_text = await gw._send_prompt_on_page(
                 page, prompt, files, enable_mcp=enable_mcp, new_chat=use_new_chat, task_mode=True
             )
+            cur_cid_after_send = gw._extract_chat_id(page.url) or chat_id
+            if cur_cid_after_send:
+                gw.bind_chat_cdp_url(cur_cid_after_send, cdp_url, url=page.url)
             print("Task selected and verified before send", flush=True)
 
             last: str | None = None
@@ -295,8 +312,9 @@ async def run_wake_job(name: str) -> Path:
                 print(datetime.now().isoformat(timespec="seconds"), message, file=f)
         enable_mcp = bool(cfg.get("enableMcp", False))
         timeout_sec = _resolve_timeout_sec(cfg, 240, enable_mcp=enable_mcp)
+        cdp_port = browser_tools._cdp_port(cdp_url)
         note(
-            f"start CDP 9222 {cfg['alphaBase']} persistent={bool(cfg.get('persistentTaskChat', False))} "
+            f"start CDP {cdp_port} {cfg['alphaBase']} persistent={bool(cfg.get('persistentTaskChat', False))} "
             f"mcp={enable_mcp} timeout={timeout_sec}s"
         )
         try:

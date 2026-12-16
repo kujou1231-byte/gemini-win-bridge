@@ -367,6 +367,18 @@ def _extract_explicit_chat_id(name: str, args: dict) -> str | None:
     return None
 
 
+def _extract_explicit_cdp_url(args: dict) -> str | None:
+    """Extract an explicit CDP URL from direct or autopilot tool arguments."""
+    if not isinstance(args, dict):
+        return None
+    for src in (args, *_iter_autopilot_step_args(args)):
+        for key in ("CdpUrl", "cdpUrl", "cdp_url"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
 def _extract_turn_hints(args: dict) -> list[str]:
     """Extract compact path/identifier hints from tool args for matching target web chat."""
     if not isinstance(args, dict):
@@ -428,6 +440,7 @@ class _TurnState:
         self.waiting: list = []
         self.hops = 0
         self.chat_id: str | None = None
+        self.cdp_url: str | None = None
         self.task: asyncio.Task | None = None
 
 
@@ -466,6 +479,7 @@ class Dispatcher:
         hints: list[str] | None = None,
         bucket_key: str | None = None,
         chat_id: str | None = None,
+        cdp_url: str | None = None,
     ) -> None:
         # Persisted per project bucket so parallel web chats never overwrite each other's pending state.
         try:
@@ -486,10 +500,13 @@ class Dispatcher:
             bkey = bucket_key or self._cur_key
             cur_hints = list(hints) if hints is not None else list(self._turn_hints)
             cur_cid = chat_id if chat_id is not None else getattr(self._turns.get(bkey, self._cur), "chat_id", None)
+            cur_cdp = cdp_url if cdp_url is not None else getattr(self._turns.get(bkey, self._cur), "cdp_url", None)
             if pending:
                 entry = {"pending": True, "last_call_wall": now, "hints": cur_hints}
                 if cur_cid:
                     entry["chatId"] = cur_cid
+                if cur_cdp:
+                    entry["cdpUrl"] = cur_cdp
                 buckets[bkey] = entry
             else:
                 buckets.pop(bkey, None)
@@ -539,6 +556,8 @@ class Dispatcher:
                 st.hints = [h for h in entry.get("hints") or [] if isinstance(h, str)][-12:]
                 raw_cid = entry.get("chatId")
                 st.chat_id = str(raw_cid).strip() if isinstance(raw_cid, str) and raw_cid.strip() else None
+                raw_cdp = entry.get("cdpUrl")
+                st.cdp_url = str(raw_cdp).strip() if isinstance(raw_cdp, str) and raw_cdp.strip() else None
                 self._cur = st
                 self._cur_key = str(bkey)
                 self._schedule_auto_continue(bucket_key=str(bkey))
@@ -578,7 +597,14 @@ class Dispatcher:
             st.task.cancel()
         hints_snapshot = list(st.hints)
         chat_id_snapshot = st.chat_id
-        self._save_pending(True, hints_snapshot, bucket_key=bkey, chat_id=chat_id_snapshot)
+        cdp_url_snapshot = st.cdp_url
+        self._save_pending(
+            True,
+            hints_snapshot,
+            bucket_key=bkey,
+            chat_id=chat_id_snapshot,
+            cdp_url=cdp_url_snapshot,
+        )
 
         async def _runner() -> None:
             cancelled = False
@@ -596,7 +622,9 @@ class Dispatcher:
                     fn = gemini_web_tools.trigger_auto_continue
                 kwargs: dict = {"require_incomplete_reply": True}
                 supports_fallback = False
+                supports_cdp_url = False
                 latest_cid = st.chat_id or chat_id_snapshot
+                latest_cdp = st.cdp_url or cdp_url_snapshot
                 try:
                     sig = inspect.signature(fn)
                     any_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -604,6 +632,10 @@ class Dispatcher:
                         kwargs["context_hints"] = hints_snapshot
                     if latest_cid and ("chat_id" in sig.parameters or any_kw):
                         kwargs["chat_id"] = latest_cid
+                    if "cdp_url" in sig.parameters or any_kw:
+                        supports_cdp_url = True
+                        if latest_cdp:
+                            kwargs["cdp_url"] = latest_cdp
                     if "allow_unmatched_fallback" in sig.parameters or any_kw:
                         supports_fallback = True
                     if waited and ("prompt" in sig.parameters or any_kw):
@@ -634,6 +666,9 @@ class Dispatcher:
                                 call_kwargs["chat_id"] = cur_cid
                         except (TypeError, ValueError):
                             pass
+                    cur_cdp = st.cdp_url or cdp_url_snapshot
+                    if cur_cdp and supports_cdp_url:
+                        call_kwargs["cdp_url"] = cur_cdp
                     if supports_fallback:
                         call_kwargs["allow_unmatched_fallback"] = (
                             (not hints_snapshot)
@@ -656,6 +691,7 @@ class Dispatcher:
                         "captcha_cooldown",
                         "awaiting_user_permission",
                         "chat_id_required_unmatched",
+                        "cdp_port_mismatch",
                     ) or (
                         isinstance(skipped, str) and skipped.startswith(("captcha:", "risk:", "not_logged_in"))
                     ):
@@ -744,10 +780,16 @@ class Dispatcher:
         ):
             return
         explicit_cid = _extract_explicit_chat_id(name, call_args)
+        explicit_cdp = _extract_explicit_cdp_url(call_args)
         if explicit_cid:
             try:
                 setattr(self._ctx, "_last_bound_chat_id", explicit_cid)
                 setattr(self._ctx, "_last_bound_chat_ts", time.monotonic())
+            except Exception:
+                pass
+        if explicit_cdp:
+            try:
+                setattr(self._ctx, "_last_cdp_url", explicit_cdp)
             except Exception:
                 pass
         if (
@@ -769,6 +811,8 @@ class Dispatcher:
             self._cur = self._turns.setdefault(ws_key, _TurnState())
             self._cur_key = ws_key
         now = time.monotonic()
+        if explicit_cdp:
+            self._cur.cdp_url = explicit_cdp
         if explicit_cid:
             self._cur.chat_id = explicit_cid
             for st_other in self._turns.values():

@@ -312,3 +312,106 @@ def test_collect_context_preserves_up_to_16000_chars(monkeypatch):
     over_16k = ("y" * 17500).encode("utf-8")
     monkeypatch.setattr(wake_gemini.subprocess, "run", lambda *_a, **_kw: FakeProc(over_16k))
     assert len(wake_gemini._collect_context("echo big")) == 16000
+
+
+@pytest.mark.asyncio
+async def test_wake_gemini_allows_local_9223_and_rejects_non_local(monkeypatch):
+    gw = wake_gemini.gemini_web_tools
+
+    for bad_url in (
+        "http://192.168.1.10:9223",
+        "https://127.0.0.1:9223",
+        "http://127.0.0.1:8080",
+        "http://evil.example:9222",
+        "http://127.0.0.1:9223@evil.example",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            await wake_gemini._alpha_task(
+                "mine alpha",
+                bad_url,
+                False,
+                30,
+                {"alphaBase": "https://gemini.google.com/u/1/app"},
+            )
+
+    class FakePage:
+        def __init__(self, url: str):
+            self.url = url
+            self.closed = False
+
+        def is_closed(self):
+            return self.closed
+
+        async def close(self):
+            self.closed = True
+
+        async def add_init_script(self, _s):
+            return None
+
+        async def evaluate(self, expr, arg=None):
+            if "window.name === owner" in expr:
+                return True
+            return ""
+
+    class FakeContext:
+        def __init__(self, pages_list):
+            self._pages = pages_list
+
+        async def new_page(self):
+            pg = FakePage("about:blank")
+            self._pages.append(pg)
+            return pg
+
+    class FakeBrowser:
+        def __init__(self, pages_list):
+            self.pages_list = pages_list
+            self.contexts = [FakeContext(pages_list)]
+
+        async def close(self):
+            return None
+
+    class FakePW:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    async def fast_sleep(_sec):
+        return None
+
+    seen_urls: list[str] = []
+    browser = FakeBrowser([])
+
+    async def fake_connect(_pw, cdp_url, _launch):
+        seen_urls.append(cdp_url)
+        return browser
+
+    async def fake_goto(pg, url, timeout_ms=30000):
+        pg.url = url
+
+    monkeypatch.setattr(wake_gemini.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(gw.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(gw, "async_playwright", lambda: FakePW())
+    monkeypatch.setattr(wake_gemini.browser_tools, "_connect_cdp", fake_connect)
+    monkeypatch.setattr(wake_gemini.browser_tools, "_all_pages", lambda b: b.pages_list)
+    monkeypatch.setattr(gw, "_safe_goto", fake_goto)
+    monkeypatch.setattr(gw, "_page_state_issue", AsyncMock(return_value=None))
+    monkeypatch.setattr(gw, "_find_first_visible", AsyncMock(return_value=object()))
+    monkeypatch.setattr(gw, "_require_task_mode", AsyncMock(return_value=None))
+    monkeypatch.setattr(gw, "_is_generating", AsyncMock(return_value=False))
+    monkeypatch.setattr(gw, "_send_prompt_on_page", AsyncMock(return_value=(1, "old")))
+    monkeypatch.setattr(gw, "_extract_last_response", AsyncMock(return_value=(2, '{"region":"DEU","focus":"cost"}')))
+
+    cfg = {
+        "alphaBase": "https://gemini.google.com/u/1/app",
+        "persistentTaskChat": False,
+        "enableMcp": True,
+    }
+    res_9223 = await wake_gemini._alpha_task("mine alpha", "http://127.0.0.1:9223", False, 30, cfg)
+    res_localhost = await wake_gemini._alpha_task("mine alpha", "http://localhost:9223/", False, 30, cfg)
+    assert json.loads(res_9223) == {"region": "DEU", "focus": "cost"}
+    assert json.loads(res_localhost) == {"region": "DEU", "focus": "cost"}
+    assert seen_urls == ["http://127.0.0.1:9223", "http://localhost:9223/"]
+

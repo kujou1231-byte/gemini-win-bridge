@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from contextlib import AsyncExitStack
 
 from gwb.commands import runner
 from gwb.commands.tasks import Task
@@ -349,7 +350,7 @@ async def _run_command(ctx: AppContext, args: dict) -> list[dict]:
     ws_reg = ctx.sessions.tasks_for_workspace(ws) if ws is not None else None
     from gwb.tools import browser_tools
 
-    use_cdp_queue = (not is_daemon) and browser_tools.command_touches_cdp(command)
+    cdp_ports = [] if is_daemon else browser_tools.cdp_ports_touched(command)
 
     async def _launch_and_wait() -> Task:
         started = await runner.start(
@@ -368,8 +369,12 @@ async def _run_command(ctx: AppContext, args: dict) -> list[dict]:
             await runner.wait(started, wait_ms)
         return started
 
-    if use_cdp_queue:
-        async with browser_tools.CDP_PAGE_LOCK:
+    if cdp_ports:
+        async with AsyncExitStack() as stack:
+            for port in cdp_ports:
+                await stack.enter_async_context(
+                    browser_tools.cdp_lock_for(f"http://127.0.0.1:{port}")
+                )
             task = await _launch_and_wait()
     else:
         task = await _launch_and_wait()

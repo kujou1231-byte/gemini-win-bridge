@@ -48,10 +48,13 @@ from gwb.tools.gemini_mailbox import (  # noqa: F401
     _sessions_path,
     _upsert_session,
     ack_mailbox_messages,
+    bind_chat_cdp_url,
+    chat_cdp_registry,
     coalesce_mailbox_messages,
     drain_mailbox_messages,
     enqueue_main_chat_message,
     peek_mailbox_messages,
+    resolve_chat_cdp_url,
 )
 
 GEMINI_APP_URL = "https://gemini.google.com/app"
@@ -1184,7 +1187,7 @@ async def _wait_last_response_text(
 
 
 async def _handle_inspect(cdp_url: str, launch_edge: bool) -> list[dict]:
-    async with CDP_PAGE_LOCK:
+    async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
             try:
@@ -1276,17 +1279,19 @@ async def send_and_collect_on_chat(
     cdp_url: str = browser_tools.DEFAULT_CDP_URL,
     launch_edge: bool = False,
 ) -> dict[str, Any]:
-    """Single-tab send+collect under CDP_PAGE_LOCK, with one reload self-heal on hang."""
+    """Single-tab send+collect under per-port CDP lock, with one reload self-heal on hang."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise ToolError("prompt is required")
-    async with CDP_PAGE_LOCK:
+    async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
             try:
                 if not chat_id:
                     page = await _get_or_create_gwb_worker_page(browser)
                     if page is None:
-                        raise ToolError("9222 Edge 唯一工作标签页正被外部脚本占用，请稍后重试。")
+                        raise ToolError(
+                            f"{browser_tools._cdp_port(cdp_url)} Edge 唯一工作标签页正被外部脚本占用，请稍后重试。"
+                        )
                 else:
                     page = await _get_or_create_primary_page(browser, chat_id=chat_id)
                 if close_extra_tabs:
@@ -1334,7 +1339,10 @@ async def send_and_collect_on_chat(
                                 role=role,
                                 title=final_title or role,
                                 url=page.url,
+                                cdp_url=cdp_url,
                             )
+                        else:
+                            bind_chat_cdp_url(final_cid, cdp_url, url=page.url)
                 return {
                     "chatId": final_cid,
                     "url": page.url,
@@ -1353,12 +1361,13 @@ async def _monitor_stream_completion(
     deadline = time.monotonic() + 210.0
     try:
         await asyncio.sleep(15.0)
+        lock = browser_tools.cdp_lock_for(cdp_url)
         async with async_playwright() as p:
             while time.monotonic() < deadline:
-                if CDP_PAGE_LOCK.locked():
+                if lock.locked():
                     await asyncio.sleep(3.0)
                     continue
-                async with CDP_PAGE_LOCK:
+                async with lock:
                     browser = await browser_tools._connect_cdp(p, cdp_url, False)
                     try:
                         target_pg = next(
@@ -1401,7 +1410,7 @@ async def enqueue_and_flush_main_chat(
     """Queue a message to MainChatMailbox, wait for main chat idle, coalesce pending items, and append."""
     if not chat_id or not body.strip():
         raise ToolError("chat_id and non-empty body are required")
-    async with CDP_PAGE_LOCK:
+    async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
             try:
@@ -1415,6 +1424,7 @@ async def enqueue_and_flush_main_chat(
                     raise ToolError("Target Gemini chat is still generating after waiting 45s")
                 if mark_as_main:
                     await _ensure_main_chat_prefix(page, chat_id)
+                bind_chat_cdp_url(chat_id, cdp_url, url=page.url)
                 queued = enqueue_main_chat_message(chat_id, sender, body)
                 items = peek_mailbox_messages(chat_id)
                 if not items:
@@ -1553,7 +1563,7 @@ async def _handle_run_parallel(args: dict, cdp_url: str, launch_edge: bool) -> l
         )
         return [text(f"### [{task0['Role']}] ({meta})\n{res.get('reply') or ''}")]
 
-    async with CDP_PAGE_LOCK:
+    async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
             created_pages: list[Page] = []
@@ -1619,6 +1629,7 @@ async def _handle_run_parallel(args: dict, cdp_url: str, launch_edge: bool) -> l
                                 role=task["Role"],
                                 title=final_title or task["Role"],
                                 url=pg.url,
+                                cdp_url=cdp_url,
                             )
                     all_pages = browser_tools._all_pages(browser)
                     tab_idx = all_pages.index(pg) if pg in all_pages else -1
@@ -1668,7 +1679,7 @@ async def _handle_followup(args: dict, cdp_url: str, launch_edge: bool) -> list[
                 raise ToolError(f"missing file: {fp}")
             clean_files.append(fp)
 
-    async with CDP_PAGE_LOCK:
+    async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
             try:
@@ -1696,6 +1707,8 @@ async def _handle_followup(args: dict, cdp_url: str, launch_edge: bool) -> list[
                     page, prompt.strip(), clean_files, timeout_s, enable_mcp=enable_mcp, task_mode=task_mode
                 )
                 cur_cid = _extract_chat_id(page.url) or chat_id or "unknown"
+                if cur_cid != "unknown":
+                    bind_chat_cdp_url(cur_cid, cdp_url, url=page.url)
                 return [text(f"### [ChatId: {cur_cid} | {page.url}]\n{reply}")]
             finally:
                 await browser.close()
@@ -1710,7 +1723,7 @@ async def _handle_switch(args: dict, cdp_url: str, launch_edge: bool) -> list[di
     if not new_chat and not chat_id and not target_url:
         raise ToolError("Action=switch requires ChatId, Url, or NewChat=true")
 
-    async with CDP_PAGE_LOCK:
+    async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
             try:
@@ -1752,7 +1765,7 @@ async def _handle_list_sessions(args: dict, cdp_url: str, launch_edge: bool) -> 
     tabs_info: list[dict[str, Any]] = []
     sidebar_chats: list[dict[str, str]] = []
     try:
-        async with CDP_PAGE_LOCK:
+        async with browser_tools.cdp_lock_for(cdp_url):
             async with async_playwright() as p:
                 browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
                 try:
@@ -1805,7 +1818,7 @@ async def _handle_cleanup(args: dict, cdp_url: str, launch_edge: bool) -> list[d
             "DeleteChats=true requires ChatIds, MatchSuffix, or OnlyRegistered=true to prevent deleting normal chats"
         )
 
-    async with CDP_PAGE_LOCK:
+    async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
             try:
@@ -1861,7 +1874,7 @@ async def _handle_tag_main(args: dict, cdp_url: str, launch_edge: bool) -> list[
     chat_id = str(args.get("ChatId") or "").strip()
     if not chat_id:
         raise ToolError("ChatId is required for Action=tag_main")
-    async with CDP_PAGE_LOCK:
+    async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
             try:
@@ -1873,6 +1886,8 @@ async def _handle_tag_main(args: dict, cdp_url: str, launch_edge: bool) -> list[
                     await _switch_chat_spa(page, chat_id)
                     await asyncio.sleep(0.8)
                 title = await _ensure_main_chat_prefix(page, chat_id)
+                if title is not None:
+                    bind_chat_cdp_url(chat_id, cdp_url, url=page.url)
                 return [
                     text(
                         json.dumps(
@@ -1887,7 +1902,8 @@ async def _handle_tag_main(args: dict, cdp_url: str, launch_edge: bool) -> list[
 
 async def _handle_gemini_web_agents(ctx: AppContext, args: dict) -> list[dict]:
     action = str(args.get("Action") or "").strip().lower()
-    cdp_url = str(args.get("CdpUrl") or browser_tools.DEFAULT_CDP_URL).strip()
+    raw_cdp_url = str(args.get("CdpUrl") or "").strip()
+    cdp_url = raw_cdp_url or browser_tools.DEFAULT_CDP_URL
     launch_edge = opt_bool(args, "LaunchEdge", False)
 
     if action == "inspect":
@@ -1907,7 +1923,7 @@ async def _handle_gemini_web_agents(ctx: AppContext, args: dict) -> list[dict]:
     if action == "tag_main":
         return await _handle_tag_main(args, cdp_url, launch_edge)
     if action == "auto_continue":
-        return await _handle_auto_continue(ctx, args, cdp_url, launch_edge)
+        return await _handle_auto_continue(ctx, args, raw_cdp_url or None, launch_edge)
     raise ToolError(
         "Action must be one of: inspect, run_parallel, followup, switch, list_sessions, cleanup, tag_main, auto_continue"
     )

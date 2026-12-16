@@ -71,21 +71,90 @@ def _upsert_session(
     role: str,
     title: str,
     url: str,
+    cdp_url: str = "",
 ) -> None:
     if not chat_id:
         return
-    records = [r for r in _load_sessions() if r.get("chatId") != chat_id]
-    records.append(
-        {
-            "chatId": chat_id,
-            "parentSession": parent_session,
-            "role": role,
-            "title": title,
-            "url": url,
-            "updatedAt": time.time(),
+    all_records = _load_sessions()
+    prev = next((r for r in all_records if isinstance(r, dict) and r.get("chatId") == chat_id), None)
+    clean_cdp = str(cdp_url or "").strip() or (
+        str(prev.get("cdpUrl") or "").strip() if isinstance(prev, dict) else ""
+    )
+    records = [r for r in all_records if not isinstance(r, dict) or r.get("chatId") != chat_id]
+    entry: dict[str, Any] = {
+        "chatId": chat_id,
+        "parentSession": parent_session,
+        "role": role,
+        "title": title,
+        "url": url,
+        "updatedAt": time.time(),
+    }
+    if clean_cdp:
+        entry["cdpUrl"] = clean_cdp
+    records.append(entry)
+    _save_sessions(records)
+
+
+def bind_chat_cdp_url(chat_id: str, cdp_url: str, *, url: str = "") -> None:
+    """Bind *chat_id* to *cdp_url* in web_sessions.json without clobbering existing title/role metadata."""
+    cid = str(chat_id or "").strip()
+    clean_cdp = str(cdp_url or "").strip()
+    if not cid or not clean_cdp:
+        return
+    all_records = _load_sessions()
+    prev = next((r for r in all_records if isinstance(r, dict) and r.get("chatId") == cid), None)
+    records = [r for r in all_records if not isinstance(r, dict) or r.get("chatId") != cid]
+    entry: dict[str, Any] = (
+        dict(prev)
+        if isinstance(prev, dict)
+        else {
+            "chatId": cid,
+            "parentSession": "GWB",
+            "role": "Main",
+            "title": "",
+            "url": url or f"https://gemini.google.com/app/{cid}",
         }
     )
+    if url and not entry.get("url"):
+        entry["url"] = url
+    entry["cdpUrl"] = clean_cdp
+    entry["updatedAt"] = time.time()
+    records.append(entry)
     _save_sessions(records)
+
+
+def chat_cdp_registry() -> dict[str, str]:
+    """Return {chat_id: cdp_url} aggregated from web_sessions.json and wake-jobs/*.json."""
+    reg: dict[str, str] = {}
+    for rec in _load_sessions():
+        if not isinstance(rec, dict):
+            continue
+        cid = str(rec.get("chatId") or "").strip()
+        cdp = str(rec.get("cdpUrl") or "").strip()
+        if cid and cdp:
+            reg[cid] = cdp
+    wake_dir = config_dir() / "wake-jobs"
+    if wake_dir.is_dir():
+        for path in sorted(wake_dir.glob("*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            cid = str(data.get("alphaChatId") or "").strip()
+            cdp = str(data.get("cdpUrl") or "").strip()
+            if cid and cdp:
+                reg[cid] = cdp
+    return reg
+
+
+def resolve_chat_cdp_url(chat_id: str | None) -> str | None:
+    """Resolve the bound CDP URL for *chat_id*, or None if unbound."""
+    cid = str(chat_id or "").strip()
+    if not cid:
+        return None
+    return chat_cdp_registry().get(cid)
 
 
 def _remove_sessions(chat_ids: set[str]) -> None:

@@ -172,20 +172,35 @@ def _should_auto_continue_reply(reply_text: str) -> bool:
     return any(m in cleaned for m in _INCOMPLETE_MARKERS)
 
 
+def _is_other_port_chat(cid: str | None, cur_port: int, registry: dict[str, str]) -> bool:
+    if not cid:
+        return False
+    bound = registry.get(cid)
+    return bool(bound and browser_tools._cdp_port(bound) != cur_port)
+
+
 async def _resolve_active_main_chat_id(
-    page: Page, explicit_chat_id: str | None = None
+    page: Page,
+    explicit_chat_id: str | None = None,
+    *,
+    cur_port: int | None = None,
+    registry: dict[str, str] | None = None,
 ) -> str | None:
     from gwb.tools import gemini_web_tools as gwt
 
     if explicit_chat_id and explicit_chat_id.strip():
         return explicit_chat_id.strip()
+    reg = registry if registry is not None else {}
     cur = gwt._extract_chat_id(page.url)
-    if cur:
+    if cur and (cur_port is None or not _is_other_port_chat(cur, cur_port, reg)):
         return cur
     for item in await gwt._read_sidebar_chats(page, limit=10):
+        cid = item.get("chatId")
         title = item.get("title") or ""
+        if cur_port is not None and _is_other_port_chat(cid, cur_port, reg):
+            continue
         if not title.startswith("↳ [子|") and "· [" not in title:
-            return item.get("chatId")
+            return cid
     return None
 
 
@@ -215,8 +230,11 @@ async def _scan_sidebar_for_incomplete(
     hints: list[str],
     allow_unmatched_fallback: bool,
     gwt: Any,
+    cdp_url: str = browser_tools.DEFAULT_CDP_URL,
 ) -> tuple[str | None, str, dict[str, Any] | None]:
     """Scan recent sidebar chats on the single persistent worker tab for an unfinished GWB reply."""
+    cur_port = browser_tools._cdp_port(cdp_url)
+    registry = gwt.chat_cdp_registry()
     checked_cids: list[str] = []
     ranked = await gwt._rank_gemini_pages(browser)
     busy_map: dict[str, Page] = {}
@@ -254,11 +272,12 @@ async def _scan_sidebar_for_incomplete(
             (item["chatId"], (item.get("title") or "").strip())
             for item in sidebar
             if item.get("chatId")
+            and not _is_other_port_chat(item.get("chatId"), cur_port, registry)
             and (item.get("title") or "").strip()
             and not (item.get("title") or "").startswith("↳ [子|")
             and "· [" not in (item.get("title") or "")
         ][: gwt.AUTO_CONTINUE_FRESH_CANDIDATES]
-        if cur_page_cid and cur_page_cid in busy_map:
+        if cur_page_cid and cur_page_cid in busy_map and not _is_other_port_chat(cur_page_cid, cur_port, registry):
             busy_pg = busy_map[cur_page_cid]
             if await gwt._chat_uses_gwb_connector(busy_pg):
                 cur_title = next((t for c, t in candidates if c == cur_page_cid), "")
@@ -423,10 +442,23 @@ async def _prepare_explicit_chat(
     *,
     context_hints: list[str] | None = None,
     prompt: str | None = None,
+    cdp_url: str = browser_tools.DEFAULT_CDP_URL,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Validate an explicit (or non-incomplete-check) target chat before flushing the continue prompt."""
     if not chat_id:
         chat_id = _extract_chat_id_from_prompt(prompt)
+    cur_port = browser_tools._cdp_port(cdp_url)
+    registry = gwt.chat_cdp_registry()
+    if chat_id and _is_other_port_chat(chat_id, cur_port, registry):
+        ctx.audit.add(
+            "auto_continue",
+            "auto_continue_skip",
+            {"chatId": chat_id, "cdpUrl": cdp_url, "boundCdpUrl": registry.get(chat_id)},
+            True,
+            "cdp_port_mismatch",
+            event="auto_continue_skip",
+        )
+        return None, {"ok": False, "skipped": "cdp_port_mismatch", "chatId": chat_id}
     for pg in await gwt._rank_gemini_pages(browser):
         if chat_id and gwt._extract_chat_id(pg.url) == chat_id and await gwt._is_page_busy_streaming(pg):
             ctx.audit.add(
@@ -470,7 +502,13 @@ async def _prepare_explicit_chat(
         for item in ordered_sidebar:
             cand_cid = item.get("chatId") or ""
             cand_title = (item.get("title") or "").strip()
-            if not cand_cid or cand_cid in registered_cids or cand_title.startswith("↳ [子|") or "· [" in cand_title:
+            if (
+                not cand_cid
+                or cand_cid in registered_cids
+                or _is_other_port_chat(cand_cid, cur_port, registry)
+                or cand_title.startswith("↳ [子|")
+                or "· [" in cand_title
+            ):
                 continue
             if strict_match and match_terms and _matches_hints(cand_title, match_terms):
                 if gwt._extract_chat_id(page.url) != cand_cid:
@@ -508,7 +546,7 @@ async def _prepare_explicit_chat(
         )
         return None, {"ok": False, "skipped": "chat_id_required_unmatched"}
     if not target_cid:
-        target_cid = await _resolve_active_main_chat_id(page, chat_id)
+        target_cid = await _resolve_active_main_chat_id(page, chat_id, cur_port=cur_port, registry=registry)
     if not target_cid:
         ctx.audit.add("auto_continue", "auto_continue_skip", {}, False, "no_main_chat", event="auto_continue_skip")
         return None, {"ok": False, "skipped": "no_main_chat"}
@@ -547,7 +585,7 @@ async def trigger_auto_continue(
     require_incomplete_reply: bool = True,
     context_hints: list[str] | None = None,
     allow_unmatched_fallback: bool = False,
-    cdp_url: str = browser_tools.DEFAULT_CDP_URL,
+    cdp_url: str | None = None,
     launch_edge: bool = False,
 ) -> dict[str, Any]:
     """Wait *delay_s*, verify main chat is idle (and incomplete if required), then append continue prompt."""
@@ -557,6 +595,23 @@ async def trigger_auto_continue(
         return {"ok": False, "skipped": "emergency_readonly"}
     if gwt.time.monotonic() < gwt._RISK_COOLDOWN_UNTIL:
         return {"ok": False, "skipped": "captcha_cooldown"}
+
+    bound_cdp = gwt.resolve_chat_cdp_url(chat_id) if chat_id else None
+    if cdp_url is None:
+        resolved_cdp_url = bound_cdp or browser_tools.DEFAULT_CDP_URL
+    else:
+        resolved_cdp_url = str(cdp_url).strip() or browser_tools.DEFAULT_CDP_URL
+        if bound_cdp and browser_tools._cdp_port(bound_cdp) != browser_tools._cdp_port(resolved_cdp_url):
+            ctx.audit.add(
+                "auto_continue",
+                "auto_continue_skip",
+                {"chatId": chat_id, "cdpUrl": resolved_cdp_url, "boundCdpUrl": bound_cdp},
+                True,
+                "cdp_port_mismatch",
+                event="auto_continue_skip",
+            )
+            return {"ok": False, "skipped": "cdp_port_mismatch", "chatId": chat_id}
+
     if delay_s > 0:
         await gwt.asyncio.sleep(delay_s)
 
@@ -565,13 +620,13 @@ async def trigger_auto_continue(
     target_cid: str | None = None
     matched_txt: str = ""
     try:
-        async with gwt.CDP_PAGE_LOCK:
+        async with gwt.browser_tools.cdp_lock_for(resolved_cdp_url):
             async with gwt.async_playwright() as p:
-                browser = await gwt.browser_tools._connect_cdp(p, cdp_url, launch_edge)
+                browser = await gwt.browser_tools._connect_cdp(p, resolved_cdp_url, launch_edge)
                 try:
                     if not chat_id and require_incomplete_reply:
                         target_cid, matched_txt, early = await _scan_sidebar_for_incomplete(
-                            ctx, browser, hints, allow_unmatched_fallback, gwt
+                            ctx, browser, hints, allow_unmatched_fallback, gwt, cdp_url=resolved_cdp_url
                         )
                     else:
                         target_cid, early = await _prepare_explicit_chat(
@@ -582,6 +637,7 @@ async def trigger_auto_continue(
                             gwt,
                             context_hints=hints,
                             prompt=prompt,
+                            cdp_url=resolved_cdp_url,
                         )
                     if early is not None:
                         return early
@@ -605,7 +661,7 @@ async def trigger_auto_continue(
             target_cid,
             "AutoContinue",
             final_prompt,
-            cdp_url=cdp_url,
+            cdp_url=resolved_cdp_url,
             launch_edge=launch_edge,
             mark_as_main=False,
             enable_mcp=True,
@@ -641,7 +697,9 @@ _EXPLICIT_RETRY_DELAY_S = 12.0
 _EXPLICIT_MAX_RETRIES = 5
 
 
-async def _handle_auto_continue(ctx: AppContext, args: dict, cdp_url: str, launch_edge: bool) -> list[dict]:
+async def _handle_auto_continue(
+    ctx: AppContext, args: dict, cdp_url: str | None, launch_edge: bool
+) -> list[dict]:
     from gwb.tools import gemini_web_tools as gwt
 
     delay_s = opt_int(args, "DelaySec", 8)
@@ -658,6 +716,7 @@ async def _handle_auto_continue(ctx: AppContext, args: dict, cdp_url: str, launc
         bound_ts = float(getattr(ctx, "_last_bound_chat_ts", 0.0) or 0.0)
         if isinstance(bound_cid, str) and bound_cid.strip() and (gwt.time.monotonic() - bound_ts) <= 600.0:
             chat_id = bound_cid.strip()
+    effective_cdp = cdp_url if cdp_url is not None else (None if chat_id else getattr(ctx, "_last_cdp_url", None))
 
     async def _run() -> None:
         cur_delay = float(delay_s)
@@ -668,7 +727,7 @@ async def _handle_auto_continue(ctx: AppContext, args: dict, cdp_url: str, launc
                 prompt=prompt,
                 delay_s=cur_delay,
                 require_incomplete_reply=False,
-                cdp_url=cdp_url,
+                cdp_url=effective_cdp,
                 launch_edge=launch_edge,
             )
             if not (isinstance(res, dict) and res.get("skipped") in ("still_generating", "driver_busy")):

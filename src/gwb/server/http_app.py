@@ -201,6 +201,17 @@ def _is_direct_loopback(request: Request) -> bool:
     return host_only in ("127.0.0.1", "localhost", "[::1]", "::1")
 
 
+def _parse_cdp_url_param(raw_url: Any, raw_port: Any) -> str | None:
+    if raw_url is not None and str(raw_url).strip():
+        return str(raw_url).strip()
+    if raw_port is not None and str(raw_port).strip():
+        port_val = int(str(raw_port).strip())
+        if not 1 <= port_val <= 65535:
+            raise ValueError("port out of range")
+        return f"http://127.0.0.1:{port_val}"
+    return None
+
+
 def cdp_queue_routes() -> list[Route]:
     """Loopback-only FIFO CDP browser queue endpoints for external local scripts."""
     from gwb.tools import browser_tools
@@ -208,6 +219,15 @@ def cdp_queue_routes() -> list[Route]:
     async def status_ep(request: Request) -> JSONResponse:
         if not _is_direct_loopback(request):
             return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        try:
+            cdp_url = _parse_cdp_url_param(
+                request.query_params.get("cdpUrl") or request.query_params.get("cdp_url"),
+                request.query_params.get("port"),
+            )
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "invalid_params"}, status_code=400)
+        if cdp_url is not None:
+            return JSONResponse(browser_tools.cdp_queue_status(cdp_url=cdp_url))
         return JSONResponse(browser_tools.cdp_queue_status())
 
     async def acquire_ep(request: Request) -> JSONResponse:
@@ -226,10 +246,14 @@ def cdp_queue_routes() -> list[Route]:
         try:
             ttl = max(5.0, min(300.0, float(body.get("ttlSec", browser_tools.CDP_LEASE_DEFAULT_S))))
             wait_s = max(0.5, min(300.0, float(body.get("waitTimeoutSec", 120.0))))
+            cdp_url = _parse_cdp_url_param(body.get("cdpUrl") or body.get("cdp_url"), body.get("port"))
         except (TypeError, ValueError):
             return JSONResponse({"ok": False, "error": "invalid_params"}, status_code=400)
         try:
-            res = await browser_tools.acquire_cdp_lease(owner=owner, ttl_s=ttl, wait_timeout_s=wait_s)
+            kwargs: dict[str, Any] = {"owner": owner, "ttl_s": ttl, "wait_timeout_s": wait_s}
+            if cdp_url is not None:
+                kwargs["cdp_url"] = cdp_url
+            res = await browser_tools.acquire_cdp_lease(**kwargs)
             return JSONResponse(res)
         except TimeoutError:
             return JSONResponse({"ok": False, "error": "cdp_queue_timeout"}, status_code=408)
@@ -242,7 +266,15 @@ def cdp_queue_routes() -> list[Route]:
         except Exception:
             return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
         ticket = str(body.get("ticket") or "") if isinstance(body, dict) else ""
-        return JSONResponse(await browser_tools.release_cdp_lease(ticket))
+        try:
+            cdp_url = (
+                _parse_cdp_url_param(body.get("cdpUrl") or body.get("cdp_url"), body.get("port"))
+                if isinstance(body, dict)
+                else None
+            )
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "invalid_params"}, status_code=400)
+        return JSONResponse(await browser_tools.release_cdp_lease(ticket, cdp_url=cdp_url))
 
     return [
         Route("/cdp-queue/status", status_ep, methods=["GET"]),

@@ -111,7 +111,7 @@ async def test_web_fetch_html_extract_and_saveto_confinement_and_claim(ws, tmp_p
 
 async def test_web_fetch_blocks_internal_ports_and_non_public_in_remote_mode(ws, tmp_path):
     local_disp = Dispatcher(_ctx(ws, tmp_path, connect="local", listen_port=7676), HANDLERS)
-    for port in (9222, 7676):
+    for port in (9222, 9223, 7676):
         blocks, err = await local_disp.call("web_fetch", {"Url": f"http://127.0.0.1:{port}/"})
         assert err
         assert "refuses" in blocks[0]["text"].lower()
