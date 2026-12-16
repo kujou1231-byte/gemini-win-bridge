@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import time
 import subprocess
@@ -53,8 +54,15 @@ _ALPHA_ALLOWED_KEYS = frozenset(
         "notes",
         "reason",
         "rationale",
+        "bug_reports",
     }
 )
+_BUG_REPORT_ALLOWED_KEYS = frozenset(
+    {"component", "severity", "title", "symptom", "evidence", "files", "suspected_files"}
+)
+_BUG_REPORT_STR_KEYS = ("component", "severity", "title", "symptom", "evidence")
+_BUG_COMPONENTS = frozenset({"brain-app", "nb-bridge", "aiworker", "gwb", "unknown"})
+_BUG_SEVERITIES = frozenset({"high", "medium", "low"})
 
 
 def _resolve_timeout_sec(cfg: dict[str, Any], default: int, *, enable_mcp: bool = False) -> int:
@@ -71,6 +79,21 @@ def _resolve_timeout_sec(cfg: dict[str, Any], default: int, *, enable_mcp: bool 
 
 def _is_valid_str_list(val: Any) -> bool:
     return isinstance(val, list) and all(isinstance(item, str) and bool(item.strip()) for item in val)
+
+
+def _is_valid_bug_report(item: Any) -> bool:
+    if isinstance(item, str):
+        return bool(item.strip()) and len(item) <= 400
+    if not isinstance(item, dict) or not set(item).issubset(_BUG_REPORT_ALLOWED_KEYS):
+        return False
+    for key in _BUG_REPORT_STR_KEYS:
+        if key in item and not isinstance(item[key], str):
+            return False
+    for files_key in ("files", "suspected_files"):
+        if files_key in item and not _is_valid_str_list(item[files_key]):
+            return False
+    title_or_symptom = str(item.get("title") or "").strip() or str(item.get("symptom") or "").strip()
+    return bool(title_or_symptom)
 
 
 def _validate_alpha_advice(data: Any) -> dict[str, Any] | None:
@@ -95,6 +118,10 @@ def _validate_alpha_advice(data: Any) -> dict[str, Any] | None:
             return None
     for text_key in ("notes", "reason", "rationale"):
         if text_key in data and not isinstance(data[text_key], str):
+            return None
+    if "bug_reports" in data:
+        bugs = data["bug_reports"]
+        if not isinstance(bugs, list) or len(bugs) > 10 or not all(_is_valid_bug_report(b) for b in bugs):
             return None
     return data
 
@@ -127,6 +154,138 @@ def _serialize_alpha_advice(data: dict[str, Any]) -> str:
     if len(encoded) > 480:
         encoded = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
     return encoded
+
+
+def _normalize_bug_report(item: str | dict[str, Any]) -> tuple[str, str, str, str, str, str, list[str], str]:
+    """Normalize a validated bug report into shared JSONL fields and explicit severity."""
+    if isinstance(item, str):
+        text = item.strip()
+        comp, sev, explicit_sev = "unknown", "medium", ""
+        title, symptom, evidence, files = text, text, "", []
+    else:
+        raw_comp = str(item.get("component") or "").strip().lower()
+        comp = raw_comp if raw_comp in _BUG_COMPONENTS else "unknown"
+        explicit_sev = str(item.get("severity") or "").strip().lower()
+        sev = explicit_sev if explicit_sev in _BUG_SEVERITIES else "medium"
+        raw_title = str(item.get("title") or "").strip()
+        raw_symptom = str(item.get("symptom") or "").strip()
+        title = raw_title or raw_symptom
+        symptom = raw_symptom
+        evidence = str(item.get("evidence") or "").strip()
+        files = []
+        for fkey in ("suspected_files", "files"):
+            val = item.get(fkey)
+            if isinstance(val, list):
+                for entry in val:
+                    fs = str(entry).strip()
+                    if fs and fs not in files:
+                        files.append(fs)
+    fp = f"{comp}:{re.sub(r'\s+', ' ', title.strip().lower())[:80]}"
+    return fp, comp, sev, title, symptom, evidence, files, explicit_sev
+
+
+def _persist_alpha_bug_reports(advice: dict[str, Any], report_dir: Path) -> int:
+    """Upsert watchdog bug_reports into sibling notebook_alpha_bridge/gemini_bug_reports.jsonl."""
+    bugs = advice.get("bug_reports")
+    if not isinstance(bugs, list) or not bugs:
+        return 0
+
+    target = Path(report_dir).parent / "notebook_alpha_bridge" / "gemini_bug_reports.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    entries: list[tuple[dict[str, Any] | None, str]] = []
+    open_by_fp: dict[str, dict[str, Any]] = {}
+    if target.is_file():
+        for line in target.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                entries.append((None, line))
+                continue
+            if not isinstance(rec, dict):
+                entries.append((None, line))
+                continue
+            entries.append((rec, line))
+            if str(rec.get("status") or "").strip().lower() == "open":
+                fp_existing = rec.get("fingerprint")
+                if isinstance(fp_existing, str) and fp_existing not in open_by_fp:
+                    open_by_fp[fp_existing] = rec
+
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    persisted = 0
+    for item in bugs:
+        if not _is_valid_bug_report(item):
+            continue
+        fp, comp, sev, title, symptom, evidence, files, explicit_sev = _normalize_bug_report(item)
+        existing = open_by_fp.get(fp)
+        if existing is not None:
+            existing["occurrences"] = int(existing.get("occurrences") or 0) + 1
+            existing["last_seen_at"] = now_str
+            if symptom:
+                existing["symptom"] = symptom
+            if evidence:
+                existing["evidence"] = evidence
+            if explicit_sev in _BUG_SEVERITIES:
+                existing["severity"] = explicit_sev
+            if files:
+                cur_files = existing.get("suspected_files")
+                merged = list(cur_files) if isinstance(cur_files, list) else []
+                for f in files:
+                    if f not in merged:
+                        merged.append(f)
+                existing["suspected_files"] = merged
+        else:
+            rec = {
+                "bug_id": f"BUG-{now_dt:%Y%m%d-%H%M%S}-{os.urandom(2).hex()}",
+                "fingerprint": fp,
+                "component": comp,
+                "severity": sev,
+                "title": title,
+                "symptom": symptom,
+                "evidence": evidence,
+                "suspected_files": files,
+                "reporter": "gemini-watchdog",
+                "status": "open",
+                "occurrences": 1,
+                "first_seen_at": now_str,
+                "last_seen_at": now_str,
+                "resolved_at": "",
+                "resolution": "",
+                "commit": "",
+            }
+            entries.append((rec, ""))
+            open_by_fp[fp] = rec
+        persisted += 1
+
+    if persisted == 0:
+        return 0
+
+    lines = [
+        json.dumps(rec, ensure_ascii=False) if rec is not None else raw
+        for rec, raw in entries
+    ]
+    payload = "\n".join(lines) + "\n"
+    tmp_path = target.with_name(f"{target.name}.{os.getpid()}.{os.urandom(2).hex()}.tmp")
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        for attempt in range(10):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return persisted
 
 
 async def _set_tab_owner(page: Any, owner: str, *, add_init: bool = True) -> None:
@@ -323,6 +482,11 @@ async def run_wake_job(name: str) -> Path:
             note(f"failed {type(exc).__name__} {str(exc).splitlines()[0][:120]}")
             raise
         note("Task verified, received " + reply)
+        advice = _parse_alpha_advice(reply)
+        if advice is not None:
+            persisted = _persist_alpha_bug_reports(advice, report_dir)
+            if persisted > 0:
+                note(f"persisted {persisted} bug_report(s)")
         path = report_dir / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.md"
         path.write_text("# Gemini Task verified\n\n" + reply + "\n", encoding="utf-8")
         return path

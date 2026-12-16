@@ -415,3 +415,198 @@ async def test_wake_gemini_allows_local_9223_and_rejects_non_local(monkeypatch):
     assert json.loads(res_localhost) == {"region": "DEU", "focus": "cost"}
     assert seen_urls == ["http://127.0.0.1:9223", "http://localhost:9223/"]
 
+
+def test_alpha_advice_bug_reports_validation():
+    ok_payload = json.dumps(
+        {
+            "region": "DEU",
+            "focus": "cost",
+            "bug_reports": [
+                "Bridge socket stalled during polling",
+                {
+                    "component": "gwb",
+                    "severity": "high",
+                    "title": "Watchdog timeout",
+                    "symptom": "480s exceeded",
+                    "evidence": "alpha_task_events.log line 42",
+                    "files": ["wake_gemini.py"],
+                },
+                {
+                    "component": "nb-bridge",
+                    "symptom": "agy_ops status missing key",
+                    "suspected_files": ["agy_ops.py"],
+                },
+            ],
+        }
+    )
+    parsed = wake_gemini._parse_alpha_advice(ok_payload)
+    assert parsed is not None
+    assert len(parsed["bug_reports"]) == 3
+
+    empty_ok = wake_gemini._parse_alpha_advice('{"region":"DEU","focus":"cost","bug_reports":[]}')
+    assert empty_ok == {"region": "DEU", "focus": "cost", "bug_reports": []}
+
+    bad_cases = [
+        {"region": "DEU", "focus": "cost", "bug_reports": "not-a-list"},
+        {"region": "DEU", "focus": "cost", "bug_reports": ["x"] * 11},
+        {"region": "DEU", "focus": "cost", "bug_reports": ["   "]},
+        {"region": "DEU", "focus": "cost", "bug_reports": ["x" * 401]},
+        {"region": "DEU", "focus": "cost", "bug_reports": [123]},
+        {"region": "DEU", "focus": "cost", "bug_reports": [{"title": "x", "exec": "rm"}]},
+        {"region": "DEU", "focus": "cost", "bug_reports": [{"component": "gwb"}]},
+        {"region": "DEU", "focus": "cost", "bug_reports": [{"title": "  ", "symptom": ""}]},
+        {"region": "DEU", "focus": "cost", "bug_reports": [{"title": "x", "severity": 2}]},
+        {"region": "DEU", "focus": "cost", "bug_reports": [{"title": "x", "files": [""]}]},
+        {"region": "DEU", "focus": "cost", "bug_reports": [{"title": "x", "suspected_files": "a.py"}]},
+    ]
+    for bad in bad_cases:
+        assert wake_gemini._validate_alpha_advice(bad) is None
+
+
+@pytest.mark.asyncio
+async def test_alpha_watchdog_persists_and_deduplicates_bug_reports(tmp_path, monkeypatch):
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    jobs_dir = tmp_path / "cfg" / "wake-jobs"
+    jobs_dir.mkdir(parents=True)
+    report_dir = tmp_path / "research_gbr_deu"
+    (jobs_dir / "alpha-24h-watchdog.json").write_text(
+        json.dumps(
+            {
+                "name": "alpha-24h-watchdog",
+                "alphaBase": "https://gemini.google.com/u/1/app",
+                "alphaChatId": "692affcd4d258bc8",
+                "persistentTaskChat": True,
+                "enableMcp": True,
+                "timeoutSec": 480,
+                "prompt": "Run alpha check",
+                "reportDir": str(report_dir),
+                "cdpUrl": "http://127.0.0.1:9223",
+                "launchEdge": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(wake_gemini, "load_config", lambda: SimpleNamespace(emergency_readonly=False))
+
+    bridge_dir = tmp_path / "notebook_alpha_bridge"
+    bridge_dir.mkdir(parents=True)
+    jsonl_path = bridge_dir / "gemini_bug_reports.jsonl"
+    # Pre-seed a resolved bug with a fingerprint that later recurs, plus a non-JSON line to preserve.
+    jsonl_path.write_text(
+        json.dumps(
+            {
+                "bug_id": "BUG-20261215-000001-aaaa",
+                "fingerprint": "aiworker:old resolved issue",
+                "component": "aiworker",
+                "severity": "low",
+                "title": "Old resolved issue",
+                "symptom": "fixed earlier",
+                "evidence": "",
+                "suspected_files": [],
+                "reporter": "gemini-watchdog",
+                "status": "resolved",
+                "occurrences": 1,
+                "first_seen_at": "2026-12-15 00:00:01",
+                "last_seen_at": "2026-12-15 00:00:01",
+                "resolved_at": "2026-12-15 01:00:00",
+                "resolution": "patched",
+                "commit": "abc123",
+            }
+        )
+        + "\n# keep-existing-raw-line\n",
+        encoding="utf-8",
+    )
+
+    replies = iter(
+        [
+            json.dumps(
+                {
+                    "region": "DEU",
+                    "focus": "cost",
+                    "bug_reports": [
+                        {
+                            "component": "GWB",
+                            "severity": "UNKNOWN_SEV",
+                            "title": "Task timeout  on  9223",
+                            "symptom": "hung at idle",
+                            "evidence": "run 1",
+                            "files": ["wake_gemini.py"],
+                        },
+                        "Bridge   socket reset",
+                    ],
+                }
+            ),
+            json.dumps(
+                {
+                    "region": "DEU",
+                    "focus": "cost",
+                    "bug_reports": [
+                        {
+                            "component": "gwb",
+                            "severity": "HIGH",
+                            "title": "task timeout on 9223",
+                            "evidence": "run 2",
+                            "suspected_files": ["gemini_web_tools.py"],
+                        },
+                        {
+                            "component": "aiworker",
+                            "title": "Old resolved issue",
+                            "symptom": "regressed",
+                            "evidence": "run 2 regression",
+                        },
+                    ],
+                }
+            ),
+        ]
+    )
+
+    async def fake_alpha(*_args, **_kwargs):
+        return next(replies)
+
+    monkeypatch.setattr(wake_gemini, "_alpha_task", fake_alpha)
+
+    await wake_gemini.run_wake_job("alpha-24h-watchdog")
+    raw_lines_1 = jsonl_path.read_text(encoding="utf-8").splitlines()
+    assert raw_lines_1[1] == "# keep-existing-raw-line"
+    recs_1 = [json.loads(raw_lines_1[0]), json.loads(raw_lines_1[2]), json.loads(raw_lines_1[3])]
+    gwb_rec = recs_1[1]
+    str_rec = recs_1[2]
+    assert gwb_rec["bug_id"].startswith("BUG-")
+    assert gwb_rec["fingerprint"] == "gwb:task timeout on 9223"
+    assert gwb_rec["component"] == "gwb"
+    assert gwb_rec["severity"] == "medium"
+    assert gwb_rec["suspected_files"] == ["wake_gemini.py"]
+    assert gwb_rec["reporter"] == "gemini-watchdog"
+    assert gwb_rec["status"] == "open"
+    assert gwb_rec["occurrences"] == 1
+    assert gwb_rec["resolved_at"] == ""
+    assert gwb_rec["resolution"] == ""
+    assert gwb_rec["commit"] == ""
+    assert str_rec["fingerprint"] == "unknown:bridge socket reset"
+    assert str_rec["component"] == "unknown"
+    assert str_rec["severity"] == "medium"
+
+    await wake_gemini.run_wake_job("alpha-24h-watchdog")
+    raw_lines_2 = jsonl_path.read_text(encoding="utf-8").splitlines()
+    assert len(raw_lines_2) == 5
+    assert raw_lines_2[1] == "# keep-existing-raw-line"
+    resolved_kept = json.loads(raw_lines_2[0])
+    gwb_updated = json.loads(raw_lines_2[2])
+    regressed_new = json.loads(raw_lines_2[4])
+    assert resolved_kept["status"] == "resolved"
+    assert resolved_kept["occurrences"] == 1
+    assert gwb_updated["occurrences"] == 2
+    assert gwb_updated["bug_id"] == gwb_rec["bug_id"]
+    assert gwb_updated["first_seen_at"] == gwb_rec["first_seen_at"]
+    assert gwb_updated["evidence"] == "run 2"
+    assert gwb_updated["symptom"] == "hung at idle"
+    assert gwb_updated["severity"] == "high"
+    assert gwb_updated["suspected_files"] == ["wake_gemini.py", "gemini_web_tools.py"]
+    assert regressed_new["fingerprint"] == "aiworker:old resolved issue"
+    assert regressed_new["status"] == "open"
+    assert regressed_new["occurrences"] == 1
+
+    log_text = (report_dir / "alpha_task_events.log").read_text(encoding="utf-8")
+    assert "persisted 2 bug_report(s)" in log_text
+
+
