@@ -258,6 +258,35 @@ _HINT_STOPWORDS = frozenset(
 
 
 _PATH_IN_TEXT_RE = re.compile(r"(?:[A-Za-z]:[\\/]+|/)[^\s\"'<>|;,()`]+")
+_QUOTED_PATH_RE = re.compile(r"""['"]([A-Za-z]:[\\/][^'"\r\n]+)['"]""")
+_INTERPRETER_EXE_RE = re.compile(
+    r"(?:^|[\\/])(?:python\d*(?:\.\d+)?|node|pwsh|powershell|cmd|git|bash|sh)(?:\.exe)?$",
+    re.IGNORECASE,
+)
+_TOOL_PATH_MARKERS = ("\\appdata\\local\\programs\\", "\\program files", "\\windows\\", "\\pnpm-node", "\\.venv\\")
+
+
+def _is_tool_or_interpreter_path(p: str) -> bool:
+    norm = p.replace("/", "\\").strip()
+    if not norm or _INTERPRETER_EXE_RE.search(norm):
+        return True
+    low = norm.lower()
+    return any(m in low for m in _TOOL_PATH_MARKERS)
+
+
+def _extract_command_project_path(text_val: str) -> str | None:
+    """Pick the first business/project path from shell/code text, skipping interpreters."""
+    snippet = text_val[:4000]
+    candidates = [*_QUOTED_PATH_RE.findall(snippet), *_PATH_IN_TEXT_RE.findall(snippet)]
+    for cand in candidates:
+        cleaned = cand.strip().rstrip(".,;:")
+        if not cleaned or _is_tool_or_interpreter_path(cleaned):
+            continue
+        segs = [s for s in re.split(r"[\\/]+", cleaned.strip("\\/ ")) if s and not s.endswith(":")]
+        if not segs or (len(segs) == 1 and len(segs[0]) <= 2 and not os.path.isdir(cleaned)):
+            continue
+        return cleaned
+    return None
 
 
 def _iter_autopilot_step_args(args: dict) -> list[dict]:
@@ -571,9 +600,9 @@ class Dispatcher:
                 for k in ("CommandLine", "code"):
                     v = src.get(k)
                     if isinstance(v, str) and v:
-                        m = _PATH_IN_TEXT_RE.search(v[:4000])
-                        if m:
-                            raw_p = m.group(0)
+                        picked = _extract_command_project_path(v)
+                        if picked:
+                            raw_p = picked
                             break
             if raw_p is not None:
                 break

@@ -258,3 +258,108 @@ async def test_driver_busy_retries_do_not_consume_normal_attempts(tmp_path: Path
     await disp._turns["b1"].task
     assert seen == [0.0, 15.0, 15.0, 0.0]
     assert disp._turns["b1"].hops == 1
+
+
+def test_extract_chat_id_and_app_base_url_with_account_prefix():
+    from gwb.tools.gemini_mailbox import _app_base_url, _extract_chat_id
+
+    assert _extract_chat_id("/u/1/app/aaaa1111bbbb2222?pageId=none&pli=1") == "aaaa1111bbbb2222"
+    assert _extract_chat_id("https://gemini.google.com/u/1/app/aaaa1111bbbb2222") == "aaaa1111bbbb2222"
+    assert _extract_chat_id("/app/download") is None
+    assert _extract_chat_id("/u/1/app/settings") is None
+    assert _app_base_url("https://gemini.google.com/u/1/app?pageId=none&pli=1") == "https://gemini.google.com/u/1/app"
+    assert _app_base_url("https://gemini.google.com/u/1/app/aaaa1111bbbb2222") == "https://gemini.google.com/u/1/app"
+    assert _app_base_url("https://gemini.google.com/app/aaaa1111bbbb2222") == "https://gemini.google.com/app"
+
+
+async def test_wait_sidebar_chats_no_toggle_all_spam_and_supports_u1(monkeypatch):
+    from gwb.tools import gemini_web_tools as gwt
+
+    clicks: list[str] = []
+
+    class FakeBtn:
+        def __init__(self, aria: str, text_val: str):
+            self._aria = aria
+            self._text = text_val
+
+        async def get_attribute(self, name: str):
+            return self._aria if name == "aria-label" else None
+
+        async def inner_text(self, timeout: int = 300):
+            return self._text
+
+        async def click(self, timeout: int = 2000):
+            clicks.append(self._aria)
+
+    class FakeLoc:
+        def __init__(self, visible: bool):
+            self._visible = visible
+            self.first = self
+
+        async def is_visible(self, timeout: int = 200):
+            return self._visible
+
+    class FakePage:
+        url = "https://gemini.google.com/u/1/app?pageId=none&pli=1"
+
+        def __init__(self, items, link_visible=False):
+            self._items = items
+            self._link_visible = link_visible
+
+        def locator(self, _sel: str):
+            return FakeLoc(self._link_visible)
+
+        async def evaluate(self, _js: str):
+            return self._items
+
+    # 1. Even if sidebar is empty, Toggle All button ("展开/收起“全部”") must never be clicked,
+    #    and normal menu button is clicked at most once across the entire poll loop.
+    toggle_all = FakeBtn("展开/收起“全部”", "全部")
+    monkeypatch.setattr(gwt, "_find_first_visible", lambda *_a, **_k: asyncio.sleep(0, result=toggle_all))
+    empty_page = FakePage([], link_visible=False)
+    assert await gwt._wait_sidebar_chats(empty_page, timeout_s=0.15, poll_s=0.03) == []
+    assert clicks == []
+
+    open_btn = FakeBtn("Open sidebar", "")
+    monkeypatch.setattr(gwt, "_find_first_visible", lambda *_a, **_k: asyncio.sleep(0, result=open_btn))
+    assert await gwt._wait_sidebar_chats(empty_page, timeout_s=0.15, poll_s=0.03) == []
+    assert clicks == ["Open sidebar"]
+
+    # 2. /u/1/app links are parsed and keep /u/1/app base URL, while /app/download is filtered out.
+    pg_u1 = FakePage(
+        [
+            {"href": "/u/1/app/cccc3333dddd4444?pageId=none&pli=1", "title": "Project Chat"},
+            {"href": "/u/1/app/download", "title": "Download"},
+        ],
+        link_visible=True,
+    )
+    chats = await gwt._wait_sidebar_chats(pg_u1, timeout_s=0.2, poll_s=0.05)
+    assert chats == [
+        {
+            "chatId": "cccc3333dddd4444",
+            "title": "Project Chat",
+            "url": "https://gemini.google.com/u/1/app/cccc3333dddd4444",
+        }
+    ]
+
+
+def test_turn_bucket_skips_interpreters_and_handles_quoted_spaces(tmp_path: Path):
+    proj = tmp_path / "My Project" / "sub"
+    proj.mkdir(parents=True)
+    ctx = _make_ctx([tmp_path], tmp_path)
+    disp = Dispatcher(ctx, {})
+
+    b1 = disp._turn_bucket_for_args(
+        "run_command",
+        {
+            "CommandLine": (
+                r"& 'C:\Users\alice\AppData\Local\Programs\Python\Python314\python.exe' "
+                f"'{proj / 'run_worker.py'}'"
+            )
+        },
+    )
+    assert b1 is not None
+    assert "alice" not in b1.lower()
+    assert "python" not in b1.lower()
+    assert os.path.normcase(str(tmp_path.resolve())) in b1
+

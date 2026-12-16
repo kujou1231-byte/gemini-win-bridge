@@ -16,6 +16,24 @@ from gwb.tools.dispatcher import ToolError
 
 MAIN_CHAT_PREFIX = "【主对话】"
 _CHAT_ID_RE = re.compile(r"/app/([A-Za-z0-9_-]{6,})")
+_APP_BASE_RE = re.compile(r"^(https?://gemini\.google\.com(?:/u/\d+)?/app)(?:[/?#]|$)", re.IGNORECASE)
+_RESERVED_APP_SEGMENTS = frozenset(
+    {
+        "download",
+        "settings",
+        "extensions",
+        "gems",
+        "mystuff",
+        "saved-info",
+        "scheduled",
+        "updates",
+        "help",
+        "faq",
+        "customize",
+        "app",
+        "unknown",
+    }
+)
 MAILBOX_LOCK = threading.Lock()
 
 
@@ -81,7 +99,19 @@ def _extract_chat_id(url: str | None) -> str | None:
     if not url:
         return None
     m = _CHAT_ID_RE.search(url)
-    return m.group(1) if m else None
+    if not m:
+        return None
+    cid = m.group(1)
+    if cid.lower() in _RESERVED_APP_SEGMENTS:
+        return None
+    return cid
+
+
+def _app_base_url(url: str | None, default: str = "https://gemini.google.com/app") -> str:
+    if not url:
+        return default
+    m = _APP_BASE_RE.match(url.strip())
+    return m.group(1) if m else default
 
 
 def _format_main_title(base_title: str) -> str:

@@ -36,6 +36,7 @@ from gwb.tools.gemini_mailbox import (  # noqa: F401
     _CHAT_ID_RE,
     MAILBOX_LOCK,
     MAIN_CHAT_PREFIX,
+    _app_base_url,
     _extract_chat_id,
     _format_child_title,
     _format_main_title,
@@ -110,7 +111,10 @@ _RISK_MARKERS = (
 _SIDEBAR_OPEN_SELECTORS = (
     'button[aria-label*="Open sidebar"]',
     'button[data-test-id="side-nav-sparkle-button"]',
-    'button[aria-label*="展开"]',
+    'button[aria-label*="打开侧边栏"]',
+    'button[aria-label*="展开菜单"]',
+    'button[aria-label*="主菜单"]',
+    'button[aria-label*="Main menu"]',
 )
 _RENAME_MENU_SELECTORS = (
     'button[data-test-id="rename-button"]',
@@ -713,7 +717,8 @@ async def _get_or_create_gwb_worker_page(browser: Any) -> Page | None:
 async def _switch_chat_spa(page: Page, chat_id: str | None) -> None:
     """Switch chats inside the current Gemini SPA tab via clicks, falling back to goto only when needed."""
     url = getattr(page, "url", "") or ""
-    dest = f"{GEMINI_APP_URL}/{chat_id}" if chat_id else GEMINI_APP_URL
+    base_url = _app_base_url(url, GEMINI_APP_URL)
+    dest = f"{base_url}/{chat_id}" if chat_id else base_url
     if "gemini.google.com" not in url.lower():
         await _safe_goto(page, dest, timeout_ms=25000)
         await _mark_gwb_worker_page(page)
@@ -724,7 +729,7 @@ async def _switch_chat_spa(page: Page, chat_id: str | None) -> None:
         switched = False
         try:
             await _ensure_sidebar_open(page)
-            link = page.locator(f'a[href^="/app/{chat_id}"]').first
+            link = page.locator(f'a[href*="/app/{chat_id}"]').first
             await link.click(timeout=2000)
             for _ in range(10):
                 await asyncio.sleep(0.3)
@@ -742,7 +747,7 @@ async def _switch_chat_spa(page: Page, chat_id: str | None) -> None:
     switched = False
     try:
         btn = page.locator(
-            'a[href="/app"], [data-test-id="new-chat-button"], '
+            'a[href="/app"], a[href$="/app"], [data-test-id="new-chat-button"], '
             'button[aria-label*="New chat"], button[aria-label*="新对话"]'
         ).first
         await btn.click(timeout=2000)
@@ -754,7 +759,7 @@ async def _switch_chat_spa(page: Page, chat_id: str | None) -> None:
     except Exception:
         switched = False
     if not switched:
-        await _safe_goto(page, GEMINI_APP_URL, timeout_ms=25000)
+        await _safe_goto(page, base_url, timeout_ms=25000)
         await _mark_gwb_worker_page(page)
 
 
@@ -778,7 +783,7 @@ async def _close_extra_tabs(browser: Any, keep_page: Page) -> int:
 async def _ensure_sidebar_open(page: Page) -> None:
     if not hasattr(page, "locator"):
         return
-    sample = page.locator('a[href^="/app/"]').first
+    sample = page.locator('a[href*="/app/"]').first
     try:
         if await sample.is_visible(timeout=200):
             return
@@ -786,6 +791,13 @@ async def _ensure_sidebar_open(page: Page) -> None:
         pass
     btn = await _find_first_visible(page, _SIDEBAR_OPEN_SELECTORS, timeout_ms=300)
     if btn is not None:
+        try:
+            aria = (await btn.get_attribute("aria-label") or "").lower()
+            txt = (await btn.inner_text(timeout=300) or "").lower()
+            if "全部" in aria or "全部" in txt or "toggle all" in aria:
+                return
+        except Exception:
+            pass
         try:
             await btn.click(timeout=2000)
             await asyncio.sleep(0.4)
@@ -795,7 +807,7 @@ async def _ensure_sidebar_open(page: Page) -> None:
 
 async def _open_chat_menu(page: Page, chat_id: str) -> tuple[Any, str] | None:
     await _ensure_sidebar_open(page)
-    conv = page.locator(f'a[href^="/app/{chat_id}"]').first
+    conv = page.locator(f'a[href*="/app/{chat_id}"]').first
     try:
         if not await conv.is_visible(timeout=2000):
             return None
@@ -923,17 +935,17 @@ async def _delete_chat_in_sidebar(page: Page, chat_id: str) -> bool:
         return False
 
 
-async def _read_sidebar_chats(page: Page, limit: int = 30) -> list[dict[str, str]]:
-    await _ensure_sidebar_open(page)
+async def _read_sidebar_chats_raw(page: Page, limit: int = 30) -> list[dict[str, str]]:
     try:
         items = await page.evaluate(
-            f"""() => Array.from(document.querySelectorAll('a[href^="/app/"]')).slice(0, {limit}).map(a => ({{
+            f"""() => Array.from(document.querySelectorAll('a[href*="/app/"]')).slice(0, {limit}).map(a => ({{
                 title: (a.innerText || '').trim().replace(/\\s+/g, ' '),
                 href: a.getAttribute('href') || ''
             }}))"""
         )
     except Exception:
         return []
+    base_url = _app_base_url(getattr(page, "url", ""), GEMINI_APP_URL)
     out: list[dict[str, str]] = []
     seen: set[str] = set()
     for item in items or []:
@@ -942,16 +954,30 @@ async def _read_sidebar_chats(page: Page, limit: int = 30) -> list[dict[str, str
         if not cid or not title or cid in seen:
             continue
         seen.add(cid)
-        out.append({"chatId": cid, "title": title, "url": f"{GEMINI_APP_URL}/{cid}"})
+        out.append({"chatId": cid, "title": title, "url": f"{base_url}/{cid}"})
     return out
+
+
+async def _read_sidebar_chats(page: Page, limit: int = 30) -> list[dict[str, str]]:
+    await _ensure_sidebar_open(page)
+    return await _read_sidebar_chats_raw(page, limit=limit)
+
+
+_ORIG_READ_SIDEBAR_CHATS = _read_sidebar_chats
 
 
 async def _wait_sidebar_chats(
     page: Page, *, limit: int = 12, timeout_s: float = 30.0, poll_s: float = 0.6
 ) -> list[dict[str, str]]:
+    # Try opening the sidebar at most once; never spam-click toggles inside the poll loop.
+    if _read_sidebar_chats is _ORIG_READ_SIDEBAR_CHATS:
+        await _ensure_sidebar_open(page)
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        chats = await _read_sidebar_chats(page, limit=limit)
+        if _read_sidebar_chats is _ORIG_READ_SIDEBAR_CHATS:
+            chats = await _read_sidebar_chats_raw(page, limit=limit)
+        else:
+            chats = await _read_sidebar_chats(page, limit=limit)
         if chats:
             return chats
         await asyncio.sleep(poll_s)
