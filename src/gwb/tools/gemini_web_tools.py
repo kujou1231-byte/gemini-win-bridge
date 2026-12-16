@@ -66,7 +66,17 @@ _DRIVER_BUSY_TAB_NAME = "__gwb_driver_busy__"
 _RISK_COOLDOWN_UNTIL: float = 0.0
 _RISK_COOLDOWN_S = 180.0
 _LAST_SIDEBAR_RELOAD_AT: float = 0.0
-_SIDEBAR_RELOAD_COOLDOWN_S = 180.0
+_SIDEBAR_RELOAD_COOLDOWN_S = 600.0
+
+
+def _is_reusable_blank_url(url: str | None) -> bool:
+    low = (url or "").strip().lower()
+    return low in ("", "about:blank") or low.startswith(("edge://newtab", "chrome://newtab"))
+
+
+def _is_gwb_managed_tab_url(url: str | None) -> bool:
+    low = (url or "").strip().lower()
+    return "gemini.google.com" in low or _is_reusable_blank_url(low)
 
 
 def _mark_streaming(chat_id: str, duration_s: float) -> None:
@@ -616,7 +626,7 @@ async def _get_or_create_primary_page(browser: Any, chat_id: str | None = None) 
         if not await _is_driver_busy_page(pg) and not await _is_page_busy_streaming(pg):
             return pg
     for pg in pages:
-        if pg not in gemini_pages and not await _is_driver_busy_page(pg) and not await _is_page_busy_streaming(pg):
+        if pg not in gemini_pages and _is_reusable_blank_url(getattr(pg, "url", "")) and not await _is_driver_busy_page(pg):
             return pg
     if has_driver_busy:
         raise ToolError("9222 Edge 唯一工作标签页正被外部脚本占用（driver_busy），已礼让跳过。")
@@ -697,7 +707,7 @@ async def _get_or_create_gwb_worker_page(browser: Any) -> Page | None:
                 break
     if chosen is None:
         for pg in pages:
-            if not await _is_driver_busy_page(pg) and not await _is_page_busy_streaming(pg):
+            if _is_reusable_blank_url(getattr(pg, "url", "")) and not await _is_driver_busy_page(pg):
                 chosen = pg
                 await _mark_gwb_worker_page(chosen)
                 break
@@ -767,6 +777,8 @@ async def _close_extra_tabs(browser: Any, keep_page: Page) -> int:
     closed = 0
     for pg in list(browser_tools._all_pages(browser)):
         if pg is keep_page or _is_page_closed(pg):
+            continue
+        if not _is_gwb_managed_tab_url(getattr(pg, "url", "")):
             continue
         if await _is_driver_busy_page(pg):
             continue

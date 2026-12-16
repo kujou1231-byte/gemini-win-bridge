@@ -363,3 +363,66 @@ def test_turn_bucket_skips_interpreters_and_handles_quoted_spaces(tmp_path: Path
     assert "python" not in b1.lower()
     assert os.path.normcase(str(tmp_path.resolve())) in b1
 
+
+async def test_non_gemini_tabs_never_closed_or_hijacked(monkeypatch):
+    from gwb.tools import gemini_web_tools as gwt
+
+    class FakePage:
+        def __init__(self, url: str):
+            self.url = url
+            self.closed = False
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def close(self) -> None:
+            self.closed = True
+
+        async def evaluate(self, _expr: str):
+            return ""
+
+    class FakeCtx:
+        def __init__(self, pages: list[FakePage]):
+            self._pages = pages
+            self.created: list[FakePage] = []
+
+        async def new_page(self) -> FakePage:
+            pg = FakePage("about:blank")
+            self._pages.append(pg)
+            self.created.append(pg)
+            return pg
+
+    class FakeBrowser:
+        def __init__(self, pages: list[FakePage]):
+            self._pages = pages
+            self.contexts = [FakeCtx(pages)]
+
+    monkeypatch.setattr(gwt.browser_tools, "_all_pages", lambda b: b._pages)
+    monkeypatch.setattr(gwt, "_is_page_busy_streaming", lambda _pg: asyncio.sleep(0, result=False))
+
+    keep_gem = FakePage("https://gemini.google.com/u/1/app/aaaa1111bbbb2222")
+    extra_gem = FakePage("https://gemini.google.com/u/1/app/cccc3333dddd4444")
+    blank = FakePage("about:blank")
+    flow_pg = FakePage("https://flow.google.com/project/p1")
+    nb_pg = FakePage("https://notebook.google.com/notebook/n1")
+    browser = FakeBrowser([keep_gem, extra_gem, blank, flow_pg, nb_pg])
+
+    closed = await gwt._close_extra_tabs(browser, keep_gem)
+    assert closed == 2
+    assert extra_gem.closed is True
+    assert blank.closed is True
+    assert flow_pg.closed is False
+    assert nb_pg.closed is False
+
+    # When only non-Gemini tabs exist, neither primary nor worker page hijacks Flow/Notebook.
+    only_ext = FakeBrowser([flow_pg, nb_pg])
+    primary = await gwt._get_or_create_primary_page(only_ext)
+    assert primary not in (flow_pg, nb_pg)
+    assert flow_pg.closed is False and nb_pg.closed is False
+
+    only_ext2 = FakeBrowser([flow_pg, nb_pg])
+    worker = await gwt._get_or_create_gwb_worker_page(only_ext2)
+    assert worker is not None and worker not in (flow_pg, nb_pg)
+    assert flow_pg.closed is False and nb_pg.closed is False
+
+
