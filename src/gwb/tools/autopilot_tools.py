@@ -359,7 +359,7 @@ async def _handle_autopilot_run(ctx: AppContext, args: dict) -> list[dict]:
     workdir = str(ctx.guard.resolve_read(raw_wd.strip())) if isinstance(raw_wd, str) and raw_wd.strip() else None
     stop_on_error = opt_bool(args, "StopOnError", True)
     background = opt_bool(args, "Background", False)
-    notify_on_done = opt_bool(args, "NotifyOnDone", True)
+    notify_on_done = opt_bool(args, "NotifyOnDone", background)
 
     run_id = f"ap_{uuid.uuid4().hex[:10]}"
     cancel_ev = asyncio.Event()

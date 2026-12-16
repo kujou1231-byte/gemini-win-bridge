@@ -24,7 +24,8 @@ from gwb.tools import (
     goal_loop_tools,
     swarm_board_tools,
 )
-from gwb.tools._bg_state import JsonStateStore, spawn_bg
+from gwb.tools._bg_state import JsonStateStore, is_transient_web_error, spawn_bg
+from gwb.tools._http_util import build_url_opener
 from gwb.tools.dispatcher import Handler, ToolError, opt_bool, opt_int, text
 from gwb.web.notify import notify_message
 
@@ -107,12 +108,7 @@ def _check_port_or_health(health_url: str | None, host: str | None, port: int | 
             return False, "HealthUrl must be a valid http:// or https:// URL"
         try:
             req = urllib.request.Request(health_url, method="GET")
-            hn = (parsed.hostname or "").lower()
-            opener = (
-                urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                if hn in ("127.0.0.1", "localhost", "::1")
-                else urllib.request.build_opener()
-            )
+            opener = build_url_opener(parsed.hostname or "")
             with opener.open(req, timeout=5) as resp:
                 if 200 <= resp.status < 400:
                     return True, f"HTTP {resp.status}"
@@ -244,7 +240,42 @@ def _build_callback_message(state: dict[str, Any], payload: dict[str, Any]) -> s
     )
 
 
-async def _deliver_callback(ctx: AppContext, state: dict[str, Any], payload: dict[str, Any]) -> None:
+_CALLBACK_RETRY_DELAY_S: float = 15.0
+_CALLBACK_MAX_ATTEMPTS: int = 6
+
+
+async def _sleep_cancelable(seconds: float, cancel_ev: asyncio.Event | None) -> None:
+    if seconds <= 1.0:
+        await asyncio.sleep(seconds)
+        return
+    steps = max(1, int(round(seconds)))
+    for _ in range(steps):
+        if cancel_ev is not None and cancel_ev.is_set():
+            return
+        await asyncio.sleep(1.0)
+
+
+async def _deliver_with_retry(
+    coro_factory: Any, cancel_ev: asyncio.Event | None = None
+) -> Any:
+    for attempt in range(_CALLBACK_MAX_ATTEMPTS):
+        try:
+            return await coro_factory()
+        except Exception as exc:
+            if attempt + 1 >= _CALLBACK_MAX_ATTEMPTS or not is_transient_web_error(exc):
+                raise
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise
+            await _sleep_cancelable(_CALLBACK_RETRY_DELAY_S, cancel_ev)
+    return None
+
+
+async def _deliver_callback(
+    ctx: AppContext,
+    state: dict[str, Any],
+    payload: dict[str, Any],
+    cancel_ev: asyncio.Event | None = None,
+) -> None:
     mode = state["callbackMode"]
     msg = _build_callback_message(state, payload)
     cdp_url = str(state["cdpUrl"])
@@ -256,17 +287,20 @@ async def _deliver_callback(ctx: AppContext, state: dict[str, Any], payload: dic
         return
 
     if mode == "wake_new_chat":
-        res = await gemini_web_tools.send_and_collect_on_chat(
-            msg,
-            chat_id=None,
-            parent_session=f"Watch/{state['name']}",
-            role="Alert",
-            timeout_s=180,
-            auto_rename=True,
-            delete_after=False,
-            enable_mcp=True,
-            cdp_url=cdp_url,
-            launch_edge=launch_edge,
+        res = await _deliver_with_retry(
+            lambda: gemini_web_tools.send_and_collect_on_chat(
+                msg,
+                chat_id=None,
+                parent_session=f"Watch/{state['name']}",
+                role="Alert",
+                timeout_s=180,
+                auto_rename=True,
+                delete_after=False,
+                enable_mcp=True,
+                cdp_url=cdp_url,
+                launch_edge=launch_edge,
+            ),
+            cancel_ev,
         )
         state["callbackDelivered"] = f"wake_new_chat:{res.get('chatId')}"
         return
@@ -276,30 +310,37 @@ async def _deliver_callback(ctx: AppContext, state: dict[str, Any], payload: dic
             "Summarize this background event into 3 concise bullet points (outcome, key metrics/errors, recommended next action):\n\n"
             + msg
         )
-        sub_res = await gemini_web_tools.send_and_collect_on_chat(
-            sub_prompt,
-            chat_id=None,
-            parent_session=f"Watch/{state['name']}",
-            role="Digest",
-            timeout_s=180,
-            auto_rename=False,
-            delete_after=True,
-            enable_mcp=False,
-            cdp_url=cdp_url,
-            launch_edge=launch_edge,
+        sub_res = await _deliver_with_retry(
+            lambda: gemini_web_tools.send_and_collect_on_chat(
+                sub_prompt,
+                chat_id=None,
+                parent_session=f"Watch/{state['name']}",
+                role="Digest",
+                timeout_s=180,
+                auto_rename=False,
+                delete_after=True,
+                enable_mcp=False,
+                cdp_url=cdp_url,
+                launch_edge=launch_edge,
+            ),
+            cancel_ev,
         )
         digest = str(sub_res.get("reply") or msg)[:2500]
         if main_cid:
             push_msg = f"[Watcher `{state['name']}` Sub-Chat Digest]\n{digest}\n\nNextInstruction: {state.get('nextInstruction') or 'Continue.'}"
-            await gemini_web_tools.enqueue_and_flush_main_chat(
-                main_cid,
-                f"Watch/{state['name']}",
-                push_msg,
-                cdp_url=cdp_url,
-                launch_edge=launch_edge,
-                mark_as_main=True,
-                enable_mcp=True,
-                timeout_s=180,
+            await _deliver_with_retry(
+                lambda: gemini_web_tools.enqueue_and_flush_main_chat(
+                    main_cid,
+                    f"Watch/{state['name']}",
+                    push_msg,
+                    cdp_url=cdp_url,
+                    launch_edge=launch_edge,
+                    mark_as_main=True,
+                    enable_mcp=True,
+                    wait_reply=False,
+                    timeout_s=180,
+                ),
+                cancel_ev,
             )
             state["callbackDelivered"] = f"subchat_then_main:{main_cid}"
         else:
@@ -310,15 +351,19 @@ async def _deliver_callback(ctx: AppContext, state: dict[str, Any], payload: dic
     if mode == "push_main_chat":
         if not main_cid:
             raise ToolError("MainChatId is required for CallbackMode=push_main_chat")
-        await gemini_web_tools.enqueue_and_flush_main_chat(
-            main_cid,
-            f"Watch/{state['name']}",
-            msg,
-            cdp_url=cdp_url,
-            launch_edge=launch_edge,
-            mark_as_main=True,
-            enable_mcp=True,
-            timeout_s=180,
+        await _deliver_with_retry(
+            lambda: gemini_web_tools.enqueue_and_flush_main_chat(
+                main_cid,
+                f"Watch/{state['name']}",
+                msg,
+                cdp_url=cdp_url,
+                launch_edge=launch_edge,
+                mark_as_main=True,
+                enable_mcp=True,
+                wait_reply=False,
+                timeout_s=180,
+            ),
+            cancel_ev,
         )
         state["callbackDelivered"] = f"push_main_chat:{main_cid}"
 
@@ -339,7 +384,7 @@ async def _run_watcher_loop(
             if done:
                 state["payload"] = payload
                 state["status"] = "triggered"
-                await _deliver_callback(ctx, state, payload)
+                await _deliver_callback(ctx, state, payload, cancel_ev)
                 return state
             for _ in range(poll_s):
                 if cancel_ev.is_set():

@@ -1467,3 +1467,213 @@ async def test_wait_idle_before_send_does_not_reload_on_old_complete_or_brief_bu
     ok2 = await gemini_web_tools._wait_idle_before_send(pg2, timeout_s=1.0)
     assert ok2 is True
     assert pg2.reloaded == 0
+
+
+def test_checkpoint_restore_handles_dir_entries_and_skips_reparse(ws, tmp_path, monkeypatch):
+    import zipfile
+
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    proj = ws / "proj_dirs"
+    (proj / "sub").mkdir(parents=True)
+    (proj / "sub" / "ok.txt").write_text("v1", encoding="utf-8")
+    checkpoint_tools._create_checkpoint_sync(proj, "snap_dir", 10)
+
+    # Inject explicit zip directory entry ("sub/") and mutate ok.txt before restore
+    zip_path = checkpoint_tools._ckpt_root(str(proj)) / "snap_dir.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("sub/", b"")
+        zf.writestr("sub/ok.txt", b"restored_v1")
+        zf.writestr("sub/evil.txt", b"should_skip")
+    (proj / "sub" / "ok.txt").write_text("dirty", encoding="utf-8")
+
+    # Skip entries whose path traverses a reparse point without touching outside files
+    orig_is_reparse = checkpoint_tools._is_reparse
+    monkeypatch.setattr(
+        checkpoint_tools,
+        "_is_reparse",
+        lambda p: p.name == "evil.txt" or orig_is_reparse(p),
+    )
+
+    res = checkpoint_tools._restore_checkpoint_sync(proj, "snap_dir", 10)
+    assert res["ok"] is True
+    assert res["restoredFiles"] == 1
+    assert (proj / "sub" / "ok.txt").read_text(encoding="utf-8") == "restored_v1"
+    assert not (proj / "sub" / "evil.txt").exists()
+
+
+async def test_task_watcher_subchat_and_push_use_wait_reply_false_and_retry(ws, tmp_path, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(watcher_tools, "_CALLBACK_RETRY_DELAY_S", 0.01)
+    toasts = []
+    monkeypatch.setattr(watcher_tools, "notify_message", lambda t, b, *_a, **_kw: toasts.append((t, b)))
+
+    attempts = []
+
+    async def flaky_enqueue(chat_id, sender, body, **kwargs):
+        attempts.append({"chat_id": chat_id, "wait_reply": kwargs.get("wait_reply")})
+        if len(attempts) == 1:
+            raise ToolError("driver_busy: tab occupied")
+        return {"chatId": chat_id, "url": "u", "coalescedCount": 1}
+
+    monkeypatch.setattr(gemini_web_tools, "enqueue_and_flush_main_chat", flaky_enqueue)
+
+    watch_dir = ws / "w_retry"
+    watch_dir.mkdir()
+    disp = Dispatcher(_make_ctx(ws, tmp_path), HANDLERS)
+    blocks, err = await disp.call(
+        "task_watcher",
+        {
+            "Action": "watch",
+            "Name": "retry_push",
+            "TargetType": "file_watch",
+            "WatchPath": str(watch_dir),
+            "CallbackMode": "push_main_chat",
+            "MainChatId": "main_chat_888",
+            "PollIntervalSec": 2,
+            "Background": True,
+        },
+    )
+    assert not err, blocks[0]["text"]
+    wid = json.loads(blocks[0]["text"])["watcherId"]
+
+    (watch_dir / "done.flag").write_text("ok", encoding="utf-8")
+    for _ in range(30):
+        await asyncio.sleep(0.1)
+        st_blocks, _ = await disp.call("task_watcher", {"Action": "status", "WatcherId": wid})
+        st = json.loads(st_blocks[0]["text"])
+        if st["status"] != "watching":
+            break
+    assert st["status"] == "triggered"
+    assert st["callbackDelivered"] == "push_main_chat:main_chat_888"
+    assert len(attempts) == 2
+    assert all(a["wait_reply"] is False for a in attempts)
+    assert all(": failed" not in t[0] for t in toasts)
+
+
+async def test_goal_loop_tolerates_transient_timeout_and_continues(ws, tmp_path, monkeypatch):
+    from gwb.tools import goal_loop_tools
+
+    async def _fast_sleep(_s):
+        return None
+
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(goal_loop_tools.asyncio, "sleep", _fast_sleep)
+    toasts = []
+    monkeypatch.setattr(goal_loop_tools, "notify_message", lambda t, b, *_a, **_kw: toasts.append(t))
+
+    calls = 0
+
+    async def flaky_send(*_a, **_kw):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise ToolError("等待超时 180s")
+        return {"chatId": "cid_ok", "url": "u", "title": "", "reply": "GOAL_ACHIEVED", "deleted": False}
+
+    monkeypatch.setattr(gemini_web_tools, "send_and_collect_on_chat", flaky_send)
+    disp = Dispatcher(_make_ctx(ws, tmp_path), HANDLERS)
+    blocks, err = await disp.call(
+        "goal_loop",
+        {
+            "Action": "start",
+            "Name": "g-transient",
+            "Goal": "keep going on timeout",
+            "SuccessPattern": "GOAL_ACHIEVED",
+            "MaxRounds": 5,
+            "CooldownSec": 40,
+            "Background": False,
+        },
+    )
+    assert not err, blocks[0]["text"]
+    res = json.loads(blocks[0]["text"])
+    assert res["status"] == "completed", res
+    assert calls == 3
+    assert len(res["rounds"]) == 3
+    assert "transientError" in res["rounds"][0]
+    assert all("failed" not in t for t in toasts)
+
+    # Consecutive transient errors hitting _MAX_CONSECUTIVE_TRANSIENT still fail cleanly
+    async def always_busy(*_a, **_kw):
+        raise ToolError("driver_busy")
+
+    monkeypatch.setattr(gemini_web_tools, "send_and_collect_on_chat", always_busy)
+    blocks2, err2 = await disp.call(
+        "goal_loop",
+        {
+            "Action": "start",
+            "Name": "g-hard-busy",
+            "Goal": "all busy",
+            "MaxRounds": 5,
+            "CooldownSec": 40,
+            "Background": False,
+        },
+    )
+    assert not err2
+    res2 = json.loads(blocks2[0]["text"])
+    assert res2["status"] == "failed"
+
+
+async def test_autopilot_foreground_default_silent_background_notifies(ws, tmp_path, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    toasts = []
+    monkeypatch.setattr(autopilot_tools, "notify_message", lambda t, b, *_a, **_kw: toasts.append(t))
+    disp = Dispatcher(_make_ctx(ws, tmp_path), HANDLERS)
+
+    # Foreground failing step without NotifyOnDone stays silent (no popup toast)
+    blocks, _ = await disp.call(
+        "autopilot_run",
+        {
+            "Action": "run",
+            "Background": False,
+            "StopOnError": True,
+            "Steps": [{"Tool": "read_file", "Args": {"Path": str(ws / "does_not_exist.txt")}}],
+        },
+    )
+    data = json.loads(blocks[0]["text"])
+    assert data["status"] == "failed"
+    assert toasts == []
+
+    # Background run defaults to NotifyOnDone=True
+    target = ws / "ap_bg.txt"
+    blocks2, err2 = await disp.call(
+        "autopilot_run",
+        {
+            "Action": "run",
+            "Background": True,
+            "Steps": [{"Tool": "write_file", "Args": {"Path": str(target), "Content": "ok", "Overwrite": True}}],
+        },
+    )
+    assert not err2
+    rid = json.loads(blocks2[0]["text"])["runId"]
+    for _ in range(30):
+        await asyncio.sleep(0.05)
+        st_blocks, _ = await disp.call("autopilot_run", {"Action": "status", "RunId": rid})
+        if json.loads(st_blocks[0]["text"])["status"] != "running":
+            break
+    assert len(toasts) == 1
+    assert "completed" in toasts[0]
+
+
+def test_auto_continue_reply_hash_trimmed_in_memory_and_on_disk(tmp_path, monkeypatch):
+    from gwb.tools import gemini_auto_continue
+
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    gemini_auto_continue._AUTO_CONTINUED_REPLY_HASH.clear()
+    monkeypatch.setattr(gemini_auto_continue, "_REPLY_HASH_LOADED", True)
+    try:
+        for i in range(75):
+            gemini_auto_continue._AUTO_CONTINUED_REPLY_HASH[f"chat_{i}"] = f"hash_{i}"
+        gemini_auto_continue._save_reply_hashes()
+
+        assert len(gemini_auto_continue._AUTO_CONTINUED_REPLY_HASH) == 50
+        assert "chat_0" not in gemini_auto_continue._AUTO_CONTINUED_REPLY_HASH
+        assert "chat_74" in gemini_auto_continue._AUTO_CONTINUED_REPLY_HASH
+        saved = json.loads(gemini_auto_continue._reply_hash_path().read_text(encoding="utf-8"))
+        assert len(saved) == 50
+        assert "chat_24" not in saved and "chat_25" in saved
+    finally:
+        gemini_auto_continue._AUTO_CONTINUED_REPLY_HASH.clear()

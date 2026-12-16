@@ -11,6 +11,23 @@ from gwb.config import config_dir
 from gwb.files.write import atomic_write
 
 _BG_TASKS: set[asyncio.Task[Any]] = set()
+_TRANSIENT_WEB_MARKERS = (
+    "driver_busy",
+    "still generating",
+    "occupied",
+    "busy",
+    "timeout",
+    "timed out",
+    "超时",
+)
+
+
+def is_transient_web_error(exc: BaseException) -> bool:
+    """Return True for transient browser/chat contention errors safe to retry."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    msg = str(exc).lower()
+    return any(m in msg for m in _TRANSIENT_WEB_MARKERS)
 
 
 def spawn_bg(coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:

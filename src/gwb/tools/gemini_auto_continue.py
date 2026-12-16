@@ -94,10 +94,13 @@ def _ensure_reply_hashes_loaded() -> None:
 
 def _save_reply_hashes() -> None:
     try:
-        items = list(_AUTO_CONTINUED_REPLY_HASH.items())[-50:]
+        if len(_AUTO_CONTINUED_REPLY_HASH) > 50:
+            keep = dict(list(_AUTO_CONTINUED_REPLY_HASH.items())[-50:])
+            _AUTO_CONTINUED_REPLY_HASH.clear()
+            _AUTO_CONTINUED_REPLY_HASH.update(keep)
         path = _reply_hash_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(dict(items)), encoding="utf-8")
+        path.write_text(json.dumps(dict(_AUTO_CONTINUED_REPLY_HASH)), encoding="utf-8")
     except OSError:
         pass
 

@@ -515,13 +515,18 @@ def build_http_app(
         session_idle_timeout=1800,
     )
     server._session_manager = main_session_manager
+    bound_mcp = False
     for route in app.routes:
         if getattr(route, "path", None) == "/mcp":
             ep = getattr(route, "endpoint", None)
             if hasattr(ep, "session_manager"):
                 ep.session_manager = main_session_manager
+                bound_mcp = True
             elif hasattr(ep, "app") and hasattr(ep.app, "session_manager"):
                 ep.app.session_manager = main_session_manager
+                bound_mcp = True
+    if not bound_mcp:
+        raise RuntimeError("Failed to bind /mcp route to main_session_manager")
 
     @contextlib.asynccontextmanager
     async def _combined_lifespan(starlette_app):

@@ -14,7 +14,7 @@ from typing import Any
 from gwb.config import config_dir
 from gwb.context import AppContext
 from gwb.tools import autopilot_tools, browser_tools, gemini_web_tools
-from gwb.tools._bg_state import JsonStateStore, spawn_bg
+from gwb.tools._bg_state import JsonStateStore, is_transient_web_error, spawn_bg
 from gwb.tools.dispatcher import Handler, ToolError, opt_bool, opt_int, text
 from gwb.web.notify import notify_message
 
@@ -24,6 +24,7 @@ DEFAULT_MAX_ROUNDS = 15
 MAX_ROUNDS_LIMIT = 50
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 
+_MAX_CONSECUTIVE_TRANSIENT = 3
 _STORE = JsonStateStore("goals", "goalId", active_statuses=("running", "paused"))
 _GOALS = _STORE.cache
 _STOP_EVENTS: dict[str, asyncio.Event] = {}
@@ -160,6 +161,7 @@ async def _execute_goal_loop(
 
     last_fp = ""
     stagnant = 0
+    consecutive_transient = 0
     pending_check: tuple[bool, int, str] | None = None
 
     try:
@@ -228,19 +230,45 @@ async def _execute_goal_loop(
                 check_out=check_out,
                 refreshed_note=refreshed_note,
             )
-            res = await gemini_web_tools.send_and_collect_on_chat(
-                prompt,
-                chat_id=state.get("activeChatId") or None,
-                parent_session=f"Goal/{name}",
-                role=f"R{rnd}",
-                timeout_s=180,
-                auto_rename=True,
-                delete_after=False,
-                enable_mcp=bool(state.get("enableMcp", True)),
-                mark_as_main=bool(state.get("isMainChat") and state.get("activeChatId") == state.get("targetChatId")),
-                cdp_url=cdp_url,
-                launch_edge=launch_edge,
-            )
+            try:
+                res = await gemini_web_tools.send_and_collect_on_chat(
+                    prompt,
+                    chat_id=state.get("activeChatId") or None,
+                    parent_session=f"Goal/{name}",
+                    role=f"R{rnd}",
+                    timeout_s=180,
+                    auto_rename=True,
+                    delete_after=False,
+                    enable_mcp=bool(state.get("enableMcp", True)),
+                    mark_as_main=bool(state.get("isMainChat") and state.get("activeChatId") == state.get("targetChatId")),
+                    cdp_url=cdp_url,
+                    launch_edge=launch_edge,
+                )
+            except Exception as exc:
+                if is_transient_web_error(exc):
+                    consecutive_transient += 1
+                    if consecutive_transient >= _MAX_CONSECUTIVE_TRANSIENT:
+                        raise
+                    state["rounds"].append(
+                        {
+                            "round": rnd,
+                            "checkOk": False,
+                            "checkExit": check_exit,
+                            "chatId": state.get("activeChatId"),
+                            "transientError": f"{type(exc).__name__}: {str(exc)[:220]}",
+                            "replyPreview": "",
+                        }
+                    )
+                    _write_progress_md(state)
+                    _save_goal(state)
+                    if rnd < max_rounds and not stop_ev.is_set():
+                        for _ in range(cooldown_s):
+                            if stop_ev.is_set():
+                                break
+                            await asyncio.sleep(1.0)
+                    continue
+                raise
+            consecutive_transient = 0
             state["activeChatId"] = res.get("chatId") or state.get("activeChatId")
             reply = str(res.get("reply") or "")
 

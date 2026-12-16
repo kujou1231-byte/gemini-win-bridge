@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from gwb.config import config_dir
 from gwb.context import AppContext
+from gwb.tools._http_util import build_url_opener
 from gwb.tools.dispatcher import Handler, ToolError, text
 from gwb.web.notify import notify_message
 
@@ -43,12 +44,7 @@ def _send_webhook(webhook_url: str, title: str, body: str) -> str:
         method="POST",
         headers={"Content-Type": "application/json"},
     )
-    host = (parsed.hostname or "").lower()
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        if host in ("127.0.0.1", "localhost", "::1")
-        else urllib.request.build_opener()
-    )
+    opener = build_url_opener(parsed.hostname or "")
     try:
         with opener.open(req, timeout=15) as resp:
             return f"webhook HTTP {resp.status}"

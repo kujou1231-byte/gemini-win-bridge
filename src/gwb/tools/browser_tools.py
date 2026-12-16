@@ -24,6 +24,7 @@ from playwright.async_api import Page, async_playwright
 
 from gwb.config import config_dir
 from gwb.context import AppContext
+from gwb.tools._http_util import build_url_opener
 from gwb.tools.dispatcher import Handler, ToolError, opt_bool, opt_int, text
 
 DEFAULT_CDP_URL = "http://127.0.0.1:9222"
@@ -327,7 +328,7 @@ def _cdp_page_responsive(ws_url: str, timeout_s: float = 2.0) -> bool:
 
 def _evict_hung_zombie_pages(cdp_url: str) -> list[str]:
     base = cdp_url.rstrip("/")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = build_url_opener(urlparse(base).hostname or "", bypass_proxy=True)
     try:
         with opener.open(f"{base}/json/list", timeout=3) as resp:
             tabs = json.loads(resp.read().decode("utf-8"))

@@ -14,6 +14,7 @@ from typing import Any
 
 from gwb.config import config_dir
 from gwb.context import AppContext
+from gwb.files.write import atomic_write
 from gwb.tools.dispatcher import Handler, ToolError, opt_int, req, text
 from gwb.tools.file_tools import check_confinement
 
@@ -162,12 +163,33 @@ def _restore_checkpoint_sync(base: Path, name: str, max_file_mb: int) -> dict[st
 
     restored = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.namelist():
-            target = (base / member).resolve()
+        for info in zf.infolist():
+            member = info.filename
+            if info.is_dir() or member.endswith(("/", "\\")):
+                continue
+            raw_target = base / member
+            cur = raw_target
+            has_reparse = False
+            while True:
+                if _is_reparse(cur):
+                    has_reparse = True
+                    break
+                if cur == base or cur.parent == cur:
+                    break
+                cur = cur.parent
+            if has_reparse:
+                continue
+            target = raw_target.resolve()
             if not target.is_relative_to(base_resolved):
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(zf.read(member))
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write(str(target), zf.read(member))
+            except Exception as exc:
+                raise ToolError(
+                    f"Checkpoint restore failed at {member}: {exc} "
+                    f"(pre-restore safety backup preserved as {backup['name']})"
+                ) from exc
             restored += 1
 
     return {
