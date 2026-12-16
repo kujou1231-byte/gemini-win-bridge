@@ -37,7 +37,7 @@ def _collect_context(cmd: str) -> str:
     if proc.returncode:
         raise RuntimeError(f"context command failed (exit {proc.returncode})")
     out = decode_output(proc.stdout or b"").strip()
-    return out[:6000]
+    return out[:16000]
 
 
 _ALPHA_REGIONS = frozenset({"DEU", "GBR", "EUR", "USA", "GLB"})

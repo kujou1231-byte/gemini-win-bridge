@@ -293,3 +293,22 @@ async def test_alpha_watchdog_run_wake_job_writes_verified_report_and_scales_mcp
     assert payload["region"] == "DEU"
     assert payload["priority_remedy_ids"] == ["r1"]
     assert payload["stop_datasets"] == ["d1"]
+
+
+def test_collect_context_preserves_up_to_16000_chars(monkeypatch):
+    payload_9k = json.dumps({"data": ["x" * 100 for _ in range(85)]})
+    assert 6000 < len(payload_9k) < 16000
+
+    class FakeProc:
+        def __init__(self, out_bytes: bytes):
+            self.returncode = 0
+            self.stdout = out_bytes
+
+    monkeypatch.setattr(wake_gemini.subprocess, "run", lambda *_a, **_kw: FakeProc(payload_9k.encode("utf-8")))
+    got = wake_gemini._collect_context("echo ok")
+    assert got == payload_9k
+    assert json.loads(got) == json.loads(payload_9k)
+
+    over_16k = ("y" * 17500).encode("utf-8")
+    monkeypatch.setattr(wake_gemini.subprocess, "run", lambda *_a, **_kw: FakeProc(over_16k))
+    assert len(wake_gemini._collect_context("echo big")) == 16000
