@@ -181,6 +181,76 @@ def health_endpoint(ctx: AppContext) -> Callable:
     return health
 
 
+def _is_direct_loopback(request: Request) -> bool:
+    """True only for direct local loopback callers (never tunneled/proxied public requests)."""
+    if any(
+        h in request.headers
+        for h in ("x-forwarded-for", "x-real-ip", "cf-connecting-ip", "forwarded")
+    ):
+        return False
+    client_host = request.client.host if request.client else ""
+    if client_host not in ("127.0.0.1", "::1", "testclient"):
+        return False
+    raw_host = (request.headers.get("host") or "").strip().lower()
+    if raw_host.startswith("["):
+        host_only = raw_host.split("]", 1)[0] + "]"
+    else:
+        host_only = raw_host.split(":", 1)[0]
+    if host_only == "testserver":
+        return client_host == "testclient"
+    return host_only in ("127.0.0.1", "localhost", "[::1]", "::1")
+
+
+def cdp_queue_routes() -> list[Route]:
+    """Loopback-only FIFO CDP browser queue endpoints for external local scripts."""
+    from gwb.tools import browser_tools
+
+    async def status_ep(request: Request) -> JSONResponse:
+        if not _is_direct_loopback(request):
+            return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        return JSONResponse(browser_tools.cdp_queue_status())
+
+    async def acquire_ep(request: Request) -> JSONResponse:
+        if not _is_direct_loopback(request):
+            return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        body: dict[str, Any] = {}
+        try:
+            raw = await request.body()
+            if raw:
+                parsed = await request.json()
+                if isinstance(parsed, dict):
+                    body = parsed
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+        owner = str(body.get("owner") or "external")
+        try:
+            ttl = max(5.0, min(300.0, float(body.get("ttlSec", browser_tools.CDP_LEASE_DEFAULT_S))))
+            wait_s = max(0.5, min(300.0, float(body.get("waitTimeoutSec", 120.0))))
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "invalid_params"}, status_code=400)
+        try:
+            res = await browser_tools.acquire_cdp_lease(owner=owner, ttl_s=ttl, wait_timeout_s=wait_s)
+            return JSONResponse(res)
+        except TimeoutError:
+            return JSONResponse({"ok": False, "error": "cdp_queue_timeout"}, status_code=408)
+
+    async def release_ep(request: Request) -> JSONResponse:
+        if not _is_direct_loopback(request):
+            return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+        ticket = str(body.get("ticket") or "") if isinstance(body, dict) else ""
+        return JSONResponse(await browser_tools.release_cdp_lease(ticket))
+
+    return [
+        Route("/cdp-queue/status", status_ep, methods=["GET"]),
+        Route("/cdp-queue/acquire", acquire_ep, methods=["POST"]),
+        Route("/cdp-queue/release", release_ep, methods=["POST"]),
+    ]
+
+
 class _RequireAnyScopeMiddleware(RequireAuthMiddleware):
     """Require at least one of *allowed_scopes* on the bearer token."""
 
@@ -382,7 +452,7 @@ def build_http_app(
     )
     ro_asgi = StreamableHTTPASGIApp(ro_session_manager)
 
-    routes = [Route("/healthz", health_endpoint(ctx), methods=["GET"])]
+    routes = [Route("/healthz", health_endpoint(ctx), methods=["GET"]), *cdp_queue_routes()]
     routes += extra_routes or []
     auth = None
     issuer = issuer_url.rstrip("/") if issuer_url else None

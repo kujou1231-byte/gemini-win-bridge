@@ -11,7 +11,10 @@ import re
 import socket
 import struct
 import subprocess
+import time
 import urllib.request
+import uuid
+import weakref
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -34,8 +37,154 @@ def _default_profile_dir() -> str:
 
 
 DEFAULT_PROFILE_DIR = _default_profile_dir()
+class _LoopAwareLock:
+    """FIFO asyncio.Lock scoped per running event loop (avoids cross-loop RuntimeError)."""
+
+    def __init__(self) -> None:
+        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+    def _current(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[loop] = lock
+        return lock
+
+    def locked(self) -> bool:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return any(lk.locked() for lk in self._locks.values())
+        lock = self._locks.get(loop)
+        return lock.locked() if lock is not None else False
+
+    async def acquire(self) -> bool:
+        return await self._current().acquire()
+
+    def release(self) -> None:
+        self._current().release()
+
+    async def __aenter__(self) -> None:
+        await self._current().acquire()
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._current().release()
+
+
 EDGE_EXE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-CDP_PAGE_LOCK = asyncio.Lock()
+CDP_PAGE_LOCK = _LoopAwareLock()
+CDP_LEASE_DEFAULT_S = 60.0
+CDP_LEASE_MAX_S = 300.0
+_CDP_TOUCH_RE = re.compile(
+    r"(?:127\.0\.0\.1|localhost):9222|--remote-debugging-port\s*=\s*9222|connect_over_cdp",
+    re.IGNORECASE,
+)
+_CDP_LEASE: dict[str, Any] | None = None
+_CDP_WAITERS: list[dict[str, Any]] = []
+
+
+def command_touches_cdp(text_val: str) -> bool:
+    """True when *text_val* directly targets the shared Edge CDP port (9222)."""
+    return bool(text_val and _CDP_TOUCH_RE.search(text_val))
+
+
+def cdp_queue_status() -> dict[str, Any]:
+    """Return current FIFO CDP queue state (lock, active lease, waiters)."""
+    lease = None
+    if _CDP_LEASE is not None:
+        lease = {
+            "ticket": _CDP_LEASE["ticket"],
+            "owner": _CDP_LEASE["owner"],
+            "acquiredAt": _CDP_LEASE["acquiredAt"],
+            "expiresAt": _CDP_LEASE["expiresAt"],
+        }
+    return {
+        "ok": True,
+        "locked": CDP_PAGE_LOCK.locked(),
+        "lease": lease,
+        "waiting": len(_CDP_WAITERS),
+        "waiters": list(_CDP_WAITERS),
+    }
+
+
+async def acquire_cdp_lease(
+    owner: str = "external",
+    ttl_s: float = CDP_LEASE_DEFAULT_S,
+    wait_timeout_s: float = 120.0,
+) -> dict[str, Any]:
+    """Queue on CDP_PAGE_LOCK in FIFO order and hold an auto-expiring lease ticket."""
+    global _CDP_LEASE
+    clean_owner = (str(owner or "external").strip() or "external")[:80]
+    ttl = max(0.05, min(CDP_LEASE_MAX_S, float(ttl_s)))
+    wait_s = max(0.05, min(300.0, float(wait_timeout_s)))
+    ticket = f"cdp_{uuid.uuid4().hex[:12]}"
+    waiter_info = {"ticket": ticket, "owner": clean_owner, "enqueuedAt": round(time.time(), 3)}
+    _CDP_WAITERS.append(waiter_info)
+    acquired = asyncio.Event()
+    release_ev = asyncio.Event()
+
+    async def _hold() -> None:
+        global _CDP_LEASE
+        try:
+            async with CDP_PAGE_LOCK:
+                if waiter_info in _CDP_WAITERS:
+                    _CDP_WAITERS.remove(waiter_info)
+                now = time.time()
+                _CDP_LEASE = {
+                    "ticket": ticket,
+                    "owner": clean_owner,
+                    "acquiredAt": round(now, 3),
+                    "expiresAt": round(now + ttl, 3),
+                    "_release_ev": release_ev,
+                    "_holder_task": asyncio.current_task(),
+                }
+                acquired.set()
+                try:
+                    await asyncio.wait_for(release_ev.wait(), timeout=ttl)
+                except asyncio.TimeoutError:
+                    pass
+                finally:
+                    if _CDP_LEASE is not None and _CDP_LEASE.get("ticket") == ticket:
+                        _CDP_LEASE = None
+        finally:
+            if waiter_info in _CDP_WAITERS:
+                _CDP_WAITERS.remove(waiter_info)
+
+    holder = asyncio.create_task(_hold())
+    try:
+        await asyncio.wait_for(acquired.wait(), timeout=wait_s)
+    except asyncio.TimeoutError as exc:
+        holder.cancel()
+        try:
+            await holder
+        except (asyncio.CancelledError, Exception):
+            pass
+        raise TimeoutError("cdp_queue_timeout") from exc
+    lease_now = _CDP_LEASE or {}
+    return {
+        "ok": True,
+        "ticket": ticket,
+        "owner": clean_owner,
+        "ttlSec": ttl,
+        "expiresAt": lease_now.get("expiresAt"),
+    }
+
+
+async def release_cdp_lease(ticket: str) -> dict[str, Any]:
+    """Release an active CDP lease early so the next queued waiter proceeds immediately."""
+    tid = str(ticket or "").strip()
+    cur = _CDP_LEASE
+    if cur is None or not tid or cur.get("ticket") != tid:
+        return {"ok": True, "released": False, "reason": "not_found_or_expired"}
+    cur["_release_ev"].set()
+    holder = cur.get("_holder_task")
+    if holder is not None and not holder.done():
+        try:
+            await asyncio.wait_for(holder, timeout=2.0)
+        except Exception:
+            pass
+    return {"ok": True, "released": True, "ticket": tid}
 
 _CAPTCHA_MARKERS = (
     "recaptcha",

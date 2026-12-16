@@ -347,22 +347,32 @@ async def _run_command(ctx: AppContext, args: dict) -> list[dict]:
     cwd = _cwd(ctx)
     ws = ctx.guard.workspace_for(cwd)
     ws_reg = ctx.sessions.tasks_for_workspace(ws) if ws is not None else None
-    task = await runner.start(
-        ctx.session().tasks,
-        sid,
-        command,
-        shell,
-        is_daemon,
-        cwd,
-        summary,
-        extra_registry=ws_reg,
-    )
-    if ws is not None:
-        ctx.sessions.record_workspace_activity(ws)
-    if is_daemon:
-        # Daemons are never waited for; they outlive this call by design.
-        return [text(_task_json(task))]
-    await runner.wait(task, wait_ms)
+    from gwb.tools import browser_tools
+
+    use_cdp_queue = (not is_daemon) and browser_tools.command_touches_cdp(command)
+
+    async def _launch_and_wait() -> Task:
+        started = await runner.start(
+            ctx.session().tasks,
+            sid,
+            command,
+            shell,
+            is_daemon,
+            cwd,
+            summary,
+            extra_registry=ws_reg,
+        )
+        if ws is not None:
+            ctx.sessions.record_workspace_activity(ws)
+        if not is_daemon:
+            await runner.wait(started, wait_ms)
+        return started
+
+    if use_cdp_queue:
+        async with browser_tools.CDP_PAGE_LOCK:
+            task = await _launch_and_wait()
+    else:
+        task = await _launch_and_wait()
     return [text(_task_json(task))]
 
 

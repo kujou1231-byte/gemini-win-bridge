@@ -260,23 +260,49 @@ _HINT_STOPWORDS = frozenset(
 _PATH_IN_TEXT_RE = re.compile(r"(?:[A-Za-z]:[\\/]+|/)[^\s\"'<>|;,()`]+")
 
 
+def _iter_autopilot_step_args(args: dict) -> list[dict]:
+    """Extract nested step arg dicts from ``autopilot_run`` ``Steps`` (dict or JSON string)."""
+    steps = args.get("Steps") or args.get("steps")
+    if not isinstance(steps, list):
+        return []
+    out: list[dict] = []
+    for item in steps[:20]:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("Args")
+        if raw is None:
+            raw = item.get("args")
+        if isinstance(raw, dict):
+            out.append(raw)
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    out.append(parsed)
+            except ValueError:
+                pass
+    return out
+
+
 def _extract_turn_hints(args: dict) -> list[str]:
     """Extract compact path/identifier hints from tool args for matching target web chat."""
     if not isinstance(args, dict):
         return []
     # Only path-like strings: generic code words (import/print/...) would match unrelated chats.
     paths: list[str] = []
-    for key in ("Path", "path", "Workspace", "workspace"):
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            paths.append(val[:300])
-    paths_val = args.get("Paths")
-    if isinstance(paths_val, list):
-        paths.extend(p[:300] for p in paths_val[:4] if isinstance(p, str) and p.strip())
-    for key in ("CommandLine", "code"):
-        val = args.get(key)
-        if isinstance(val, str):
-            paths.extend(_PATH_IN_TEXT_RE.findall(val[:4000]))
+    sources = [args, *_iter_autopilot_step_args(args)]
+    for src in sources:
+        for key in ("Path", "path", "Workspace", "workspace", "Workdir", "workdir", "RepoPath"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                paths.append(val[:300])
+        paths_val = src.get("Paths") or src.get("paths")
+        if isinstance(paths_val, list):
+            paths.extend(p[:300] for p in paths_val[:4] if isinstance(p, str) and p.strip())
+        for key in ("CommandLine", "code"):
+            val = src.get(key)
+            if isinstance(val, str):
+                paths.extend(_PATH_IN_TEXT_RE.findall(val[:4000]))
     hints: list[str] = []
     seen: set[str] = set()
 
@@ -291,10 +317,11 @@ def _extract_turn_hints(args: dict) -> list[str]:
         segs = [s for s in re.split(r"[\\/]+", p.strip("\\/ ")) if s and not s.endswith(":")]
         for seg in [*segs[:3], *segs[-2:]]:
             _add(seg)
-    for key in ("Pattern", "Query"):
-        val = args.get(key)
-        if isinstance(val, str):
-            _add(val.strip()[:48])
+    for src in sources:
+        for key in ("Pattern", "Query"):
+            val = src.get(key)
+            if isinstance(val, str):
+                _add(val.strip()[:48])
     return hints[-12:]
 
 
@@ -322,6 +349,7 @@ class Dispatcher:
         # Turn state per workspace: parallel web chats on different projects must not cancel each other's
         # debounced continue check or mix their path hints.
         self._cur = _TurnState()
+        self._cur_key = "_"
         self._turns: dict[str, _TurnState] = {"_": self._cur}
         self._auto_continue_fn: Callable[..., Awaitable[dict]] | None = None
         self._last_cleanup = 0.0
@@ -338,14 +366,49 @@ class Dispatcher:
         """The registered tool names, in registration order."""
         return list(self._handlers)
 
-    def _save_pending(self, pending: bool, hints: list[str] | None = None) -> None:
-        # Persisted so a gwb restart (deploy/reboot) mid-wait does not silently drop the pending "continue".
+    def _save_pending(
+        self,
+        pending: bool,
+        hints: list[str] | None = None,
+        bucket_key: str | None = None,
+    ) -> None:
+        # Persisted per project bucket so parallel web chats never overwrite each other's pending state.
         try:
             path = config_dir() / "auto_continue_state.json"
             path.parent.mkdir(parents=True, exist_ok=True)
+            buckets: dict[str, dict] = {}
+            try:
+                old = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(old, dict) and isinstance(old.get("buckets"), dict):
+                    buckets = {
+                        str(k): v
+                        for k, v in old["buckets"].items()
+                        if isinstance(v, dict) and v.get("pending")
+                    }
+            except (OSError, ValueError):
+                pass
+            now = time.time()
+            bkey = bucket_key or self._cur_key
+            cur_hints = list(hints) if hints is not None else list(self._turn_hints)
+            if pending:
+                buckets[bkey] = {"pending": True, "last_call_wall": now, "hints": cur_hints}
+            else:
+                buckets.pop(bkey, None)
+            if buckets:
+                latest_key = max(buckets, key=lambda k: float(buckets[k].get("last_call_wall") or 0.0))
+                top_hints = list(buckets[latest_key].get("hints") or [])
+                top_wall = float(buckets[latest_key].get("last_call_wall") or now)
+            else:
+                top_hints = []
+                top_wall = now
             path.write_text(
                 json.dumps(
-                    {"pending": pending, "last_call_wall": time.time(), "hints": hints if hints is not None else self._turn_hints},
+                    {
+                        "pending": bool(buckets),
+                        "last_call_wall": top_wall,
+                        "hints": top_hints,
+                        "buckets": buckets,
+                    },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
@@ -354,16 +417,35 @@ class Dispatcher:
             pass
 
     def resume_pending_auto_continue(self, max_age_s: float = 600.0) -> bool:
-        """On startup, re-schedule a continue check that a previous process left pending."""
+        """On startup, re-schedule continue checks that a previous process left pending."""
         if self._readonly or not self._ctx.config.auto_continue_on_turn_limit or self._ctx.config.emergency_readonly:
             return False
         try:
             data = json.loads((config_dir() / "auto_continue_state.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
-        if not isinstance(data, dict) or not data.get("pending"):
+        if not isinstance(data, dict):
             return False
-        if time.time() - float(data.get("last_call_wall") or 0) > max_age_s:
+        now = time.time()
+        buckets = data.get("buckets")
+        if isinstance(buckets, dict):
+            resumed = False
+            for bkey, entry in list(buckets.items()):
+                if not isinstance(entry, dict) or not entry.get("pending"):
+                    continue
+                if now - float(entry.get("last_call_wall") or 0) > max_age_s:
+                    self._save_pending(False, [], bucket_key=str(bkey))
+                    continue
+                st = self._turns.setdefault(str(bkey), _TurnState())
+                st.hints = [h for h in entry.get("hints") or [] if isinstance(h, str)][-12:]
+                self._cur = st
+                self._cur_key = str(bkey)
+                self._schedule_auto_continue(bucket_key=str(bkey))
+                resumed = True
+            return resumed
+        if not data.get("pending"):
+            return False
+        if now - float(data.get("last_call_wall") or 0) > max_age_s:
             self._save_pending(False)
             return False
         self._turn_hints = [h for h in data.get("hints") or [] if isinstance(h, str)][-12:]
@@ -388,12 +470,13 @@ class Dispatcher:
             return None
         return None
 
-    def _schedule_auto_continue(self) -> None:
-        st = self._cur
+    def _schedule_auto_continue(self, bucket_key: str | None = None) -> None:
+        bkey = bucket_key or self._cur_key
+        st = self._turns.setdefault(bkey, self._cur)
         if st.task is not None and not st.task.done():
             st.task.cancel()
         hints_snapshot = list(st.hints)
-        self._save_pending(True, hints_snapshot)
+        self._save_pending(True, hints_snapshot, bucket_key=bkey)
 
         async def _runner() -> None:
             cancelled = False
@@ -428,7 +511,12 @@ class Dispatcher:
                 except (TypeError, ValueError):
                     pass
                 # The stopped reply may not be written/synced yet at the first look: re-check, never give up after one try.
-                for idx, delay in enumerate(TURN_AUTO_CONTINUE_RETRY_DELAYS_S):
+                idx = 0
+                busy_retries = 0
+                next_delay: float | None = None
+                while idx < len(TURN_AUTO_CONTINUE_RETRY_DELAYS_S):
+                    delay = next_delay if next_delay is not None else TURN_AUTO_CONTINUE_RETRY_DELAYS_S[idx]
+                    next_delay = None
                     call_kwargs = dict(kwargs)
                     if supports_fallback:
                         call_kwargs["allow_unmatched_fallback"] = idx == len(TURN_AUTO_CONTINUE_RETRY_DELAYS_S) - 1
@@ -439,10 +527,15 @@ class Dispatcher:
                         st.hints.clear()
                         return
                     skipped = res.get("skipped") if isinstance(res, dict) else None
+                    if skipped == "driver_busy" and busy_retries < 3:
+                        busy_retries += 1
+                        next_delay = 15.0
+                        continue
                     if skipped in ("emergency_readonly", "captcha_cooldown", "awaiting_user_permission") or (
                         isinstance(skipped, str) and skipped.startswith(("captcha:", "risk:", "not_logged_in"))
                     ):
                         return
+                    idx += 1
             except asyncio.CancelledError:
                 cancelled = True
                 raise
@@ -450,37 +543,40 @@ class Dispatcher:
                 pass
             finally:
                 if not cancelled:
-                    self._save_pending(False, [])
+                    self._save_pending(False, [], bucket_key=bkey)
 
         st.task = asyncio.create_task(_runner())
 
     def _turn_bucket_for_args(self, name: str, call_args: dict) -> str | None:
         raw_p: str | None = None
-        for k in ("Path", "path", "Workspace", "workspace", "Workdir", "RepoPath"):
-            v = call_args.get(k)
-            if isinstance(v, str) and v.strip():
-                raw_p = v.strip()
-                break
-        if raw_p is None:
-            for list_k in ("Paths", "paths"):
-                pv = call_args.get(list_k)
-                if isinstance(pv, list) and pv and isinstance(pv[0], str) and pv[0].strip():
-                    raw_p = pv[0].strip()
+        for src in (call_args, *_iter_autopilot_step_args(call_args)):
+            for k in ("Path", "path", "Workspace", "workspace", "Workdir", "workdir", "RepoPath"):
+                v = src.get(k)
+                if isinstance(v, str) and v.strip():
+                    raw_p = v.strip()
                     break
-        if raw_p is None:
-            patches = call_args.get("Patches") or call_args.get("patches")
-            if isinstance(patches, list) and patches and isinstance(patches[0], dict):
-                pv0 = patches[0].get("Path")
-                if isinstance(pv0, str) and pv0.strip():
-                    raw_p = pv0.strip()
-        if raw_p is None:
-            for k in ("CommandLine", "code"):
-                v = call_args.get(k)
-                if isinstance(v, str) and v:
-                    m = _PATH_IN_TEXT_RE.search(v[:4000])
-                    if m:
-                        raw_p = m.group(0)
+            if raw_p is None:
+                for list_k in ("Paths", "paths"):
+                    pv = src.get(list_k)
+                    if isinstance(pv, list) and pv and isinstance(pv[0], str) and pv[0].strip():
+                        raw_p = pv[0].strip()
                         break
+            if raw_p is None:
+                patches = src.get("Patches") or src.get("patches")
+                if isinstance(patches, list) and patches and isinstance(patches[0], dict):
+                    pv0 = patches[0].get("Path")
+                    if isinstance(pv0, str) and pv0.strip():
+                        raw_p = pv0.strip()
+            if raw_p is None:
+                for k in ("CommandLine", "code"):
+                    v = src.get(k)
+                    if isinstance(v, str) and v:
+                        m = _PATH_IN_TEXT_RE.search(v[:4000])
+                        if m:
+                            raw_p = m.group(0)
+                            break
+            if raw_p is not None:
+                break
         if raw_p is None:
             if name in ("poll_execution", "manage_task"):
                 return None
@@ -533,6 +629,7 @@ class Dispatcher:
         ws_key = self._turn_bucket_for_args(name, call_args)
         if ws_key:
             self._cur = self._turns.setdefault(ws_key, _TurnState())
+            self._cur_key = ws_key
         now = time.monotonic()
         if self._turn_last_ts > 0.0:
             gap = now - self._turn_last_ts
