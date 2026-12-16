@@ -93,6 +93,8 @@ class _AccountRiskError(ToolError):
     """Account/captcha/login stop signal that must never be swallowed by self-heal reloads."""
 
 _INPUT_SELECTORS = (
+    'textarea[aria-label="描述任务"]',
+    'textarea[aria-label*="task" i]',
     'div.ql-editor[contenteditable="true"]',
     'rich-textarea [contenteditable="true"]',
     '[role="textbox"][contenteditable="true"]',
@@ -529,8 +531,29 @@ async def _activate_mcp_connector(page: Page, box: Any) -> bool:
     return False
 
 
+async def _require_task_mode(page: Page, *, select: bool) -> None:
+    """Only a selected, visible Task tab authorizes a new chat. Never infer from prompt text."""
+    try:
+        label = re.compile(r"^(?:任务|任務|Tasks?)$", re.I)
+        tab = page.get_by_role("tab", name=label).or_(
+            page.get_by_role("button", name=label).and_(page.locator("[aria-pressed]"))
+        )
+        await tab.wait_for(state="visible", timeout=12000 if select else 1500)
+        marker = "aria-pressed" if await tab.get_attribute("aria-pressed", timeout=1500) is not None else "aria-selected"
+        if select and await tab.get_attribute(marker, timeout=1500) != "true":
+            await tab.click(timeout=4000)
+        for _ in range(15 if select else 1):
+            if await tab.get_attribute(marker, timeout=1200) == "true" and await tab.is_visible():
+                return
+            await asyncio.sleep(0.1)
+    except Exception as exc:
+        raise ToolError("Gemini Task tab unavailable. New chat blocked.") from exc
+    raise ToolError("Gemini Task mode unconfirmed. New chat blocked.")
+
+
 async def _send_prompt_on_page(
-    page: Page, prompt: str, files: list[str] | None, *, enable_mcp: bool = True
+    page: Page, prompt: str, files: list[str] | None, *, enable_mcp: bool = True,
+    new_chat: bool = False,
 ) -> tuple[int, str]:
     if hasattr(page, "bring_to_front"):
         try:
@@ -538,6 +561,9 @@ async def _send_prompt_on_page(
         except Exception:
             pass
     _raise_if_issue(await _page_state_issue(page))
+    require_task = new_chat or not _extract_chat_id(page.url)
+    if require_task:
+        await _require_task_mode(page, select=True)
     prev_count, prev_text = await _extract_last_response(page)
 
     if files:
@@ -576,6 +602,8 @@ async def _send_prompt_on_page(
                 send_btn = cand
                 break
         await asyncio.sleep(0.25)
+    if require_task:
+        await _require_task_mode(page, select=False)
     if send_btn is not None:
         await send_btn.click(timeout=10000)
     else:
@@ -1131,8 +1159,9 @@ async def _send_and_wait_with_self_heal(
     timeout_s: int,
     *,
     enable_mcp: bool = True,
+    new_chat: bool = False,
 ) -> str:
-    prev_count, prev_text = await _send_prompt_on_page(page, prompt, files, enable_mcp=enable_mcp)
+    prev_count, prev_text = await _send_prompt_on_page(page, prompt, files, enable_mcp=enable_mcp, new_chat=new_chat)
     try:
         return await _wait_response_stable(page, prev_count, prev_text, timeout_s)
     except _AccountRiskError:
@@ -1195,7 +1224,7 @@ async def send_and_collect_on_chat(
                     await asyncio.sleep(0.8)
 
                 reply = await _send_and_wait_with_self_heal(
-                    page, prompt.strip(), files or [], timeout_s, enable_mcp=enable_mcp
+                    page, prompt.strip(), files or [], timeout_s, enable_mcp=enable_mcp, new_chat=not chat_id
                 )
 
                 final_cid = await _wait_chat_id(page, timeout_s=3.5) or chat_id or ""
@@ -1460,7 +1489,7 @@ async def _handle_run_parallel(args: dict, cdp_url: str, launch_edge: bool) -> l
                     await asyncio.sleep(1.5)
                     use_mcp = default_use_mcp if task.get("UseMcp") is None else bool(task["UseMcp"])
                     prev_count, prev_text = await _send_prompt_on_page(
-                        page, task["Prompt"], task["Files"], enable_mcp=use_mcp
+                        page, task["Prompt"], task["Files"], enable_mcp=use_mcp, new_chat=True
                     )
                     pending.append((task, page, prev_count, prev_text))
 

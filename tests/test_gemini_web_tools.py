@@ -1129,7 +1129,7 @@ async def test_activate_mcp_connector_and_strip_duplicate_prefix(monkeypatch):
 
     class FakePage:
         def __init__(self, state):
-            self.url = "https://gemini.google.com/app/c1"
+            self.url = "https://gemini.google.com/app/abcdef1234567890"
             self.state = state
             self.keyboard = FakeKeyboard(state)
 
