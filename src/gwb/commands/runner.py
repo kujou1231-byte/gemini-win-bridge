@@ -81,20 +81,18 @@ def creationflags(daemon: bool) -> int:
     """Windows process-creation flags for a new command task.
 
     ``CREATE_NEW_PROCESS_GROUP`` puts the child into a process group of
-    its own, so a CTRL_BREAK event can be delivered to the whole
-    command tree without ever reaching gwb's own console group; the
-    child still shares our console, which is what makes the event
-    delivery possible at all (design §5.3).  Daemons get
-    ``CREATE_NO_WINDOW`` (not ``DETACHED_PROCESS``: Windows PowerShell 5.1
-    started detached with redirected pipes exits 0 without running the
-    command).  Other platforms need no flags.
+    its own, so it never shares or signals gwb's own control group, and
+    ``CREATE_NO_WINDOW`` suppresses flashing console windows for every
+    child (whether daemon or foreground — ``terminate_tree`` uses
+    ``taskkill /T /F`` plus a Job Object, so children do not need a
+    visible console; ``CREATE_NO_WINDOW`` also avoids ``DETACHED_PROCESS``
+    where Windows PowerShell 5.1 with redirected pipes exits 0 silently).
+    Other platforms need no flags.
     """
     if sys.platform != "win32":
         return 0
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP
-    if daemon:
-        flags |= subprocess.CREATE_NO_WINDOW
-    return flags
+    _ = daemon
+    return subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
 
 
 def decode_output(data: bytes) -> str:

@@ -165,10 +165,9 @@ def test_resolve_shell_cmd_flags():
 
 def test_creationflags():
     if sys.platform == "win32":
-        assert creationflags(False) == subprocess.CREATE_NEW_PROCESS_GROUP
-        assert creationflags(True) == (
-            subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-        )
+        expected = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        assert creationflags(False) == expected
+        assert creationflags(True) == expected
     else:
         assert creationflags(False) == 0
         assert creationflags(True) == 0

@@ -123,6 +123,7 @@ def stop_process(pid: int) -> bool:
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
                 capture_output=True,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             killed = proc.returncode == 0
         except OSError:

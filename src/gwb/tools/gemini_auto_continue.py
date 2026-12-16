@@ -35,6 +35,40 @@ _INCOMPLETE_MARKERS = (
 _DONE_MARKERS = ("全部完成", "已完成全部", "all done")
 _HARD_LIMIT_MARKERS = ("用尽", "耗尽", "配额", "上限", "未完成", "中断", "limit")
 _EXPLICIT_CONTINUE_RE = re.compile(r"请\s*(?:直接\s*)?(?:回复|输入|发送)[^\n]{0,50}继续", re.IGNORECASE)
+_CHAT_ID_IN_PROMPT_RE = re.compile(r"(?:ChatId|chat_id|MainChatId)\s*[:=]\s*([A-Za-z0-9_-]{6,})")
+_PROMPT_STOPWORDS = frozenset(
+    {
+        "继续",
+        "继续执行",
+        "执行",
+        "确认",
+        "已完成",
+        "主对话",
+        "已绑定",
+        "本轮",
+        "注意",
+        "工具",
+        "调用",
+        "步骤",
+        "检查",
+        "请",
+        "处理",
+        "查看",
+        "开始",
+        "完成",
+        "autocontinue",
+        "chatid",
+        "delaysec",
+        "prompt",
+        "action",
+        "auto_continue",
+        "execute",
+        "autopilot_run",
+        "run_command",
+        "read_file",
+        "write_file",
+    }
+)
 _AUTO_CONTINUED_REPLY_HASH: dict[str, str] = {}
 _REPLY_HASH_LOADED = False
 
@@ -77,6 +111,36 @@ def _matches_hints(reply_text: str, hints: list[str]) -> bool:
         return False
     low = reply_text.lower()
     return any(h.lower() in low for h in hints if h and len(h) >= 3)
+
+
+def _extract_chat_id_from_prompt(prompt: str | None) -> str | None:
+    if not prompt:
+        return None
+    m = _CHAT_ID_IN_PROMPT_RE.search(prompt)
+    return m.group(1) if m else None
+
+
+def _prompt_match_terms(prompt: str | None, context_hints: list[str] | None) -> list[str]:
+    """Build non-generic matching terms from *context_hints* and a custom *prompt*."""
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        t = tok.strip(" \t\r\n`'\".,:;!?()[]{}-_=+*/\\|<>")
+        low = t.lower()
+        if len(t) < 3 or low in _PROMPT_STOPWORDS or low in seen or t.isdigit():
+            return
+        seen.add(low)
+        terms.append(t)
+
+    for h in context_hints or []:
+        if isinstance(h, str):
+            _add(h)
+    txt = (prompt or "").strip()
+    if txt and txt != "继续":
+        for seg in re.findall(r"[A-Za-z0-9_.\-]{4,}|[\u4e00-\u9fff]{3,16}", txt):
+            _add(seg)
+    return terms[:16]
 
 
 def _should_auto_continue_reply(reply_text: str) -> bool:
@@ -177,6 +241,7 @@ async def _scan_sidebar_for_incomplete(
     target_cid: str | None = None
     matched_txt = ""
     fallback_hit: tuple[str, str] | None = None
+    cur_page_cid = gwt._extract_chat_id(getattr(page, "url", "") or "")
     for scan_round in range(2):
         checked_cids = []
         fallback_hit = None
@@ -190,6 +255,17 @@ async def _scan_sidebar_for_incomplete(
             and not (item.get("title") or "").startswith("↳ [子|")
             and "· [" not in (item.get("title") or "")
         ][: gwt.AUTO_CONTINUE_FRESH_CANDIDATES]
+        if cur_page_cid and cur_page_cid in busy_map:
+            busy_pg = busy_map[cur_page_cid]
+            if await gwt._chat_uses_gwb_connector(busy_pg):
+                cur_title = next((t for c, t in candidates if c == cur_page_cid), "")
+                busy_ctx = await gwt._read_chat_context_text(busy_pg)
+                if not hints or (cur_title and _matches_hints(cur_title, hints)) or (busy_ctx and _matches_hints(busy_ctx, hints)):
+                    ctx.audit.add(
+                        "auto_continue", "auto_continue_skip", {"chatId": cur_page_cid}, False, "still_generating",
+                        event="auto_continue_skip",
+                    )
+                    return None, "", {"ok": False, "skipped": "still_generating", "chatId": cur_page_cid}
         for idx, (cand_cid, cand_title) in enumerate(candidates):
             checked_cids.append(cand_cid)
             if cand_cid in busy_map:
@@ -264,8 +340,13 @@ async def _scan_sidebar_for_incomplete(
 
             hint_matched = (not hints) or _matches_hints(last_txt, hints) or _matches_hints(cand_title, hints)
             if not hint_matched:
+                chat_ctx = await gwt._read_chat_context_text(page)
+                if chat_ctx and _matches_hints(chat_ctx, hints):
+                    hint_matched = True
+            if not hint_matched:
                 if (
                     allow_unmatched_fallback
+                    and not hints
                     and idx == 0
                     and last_txt.strip()
                     and gwt._AUTO_CONTINUED_REPLY_HASH.get(cand_cid) != _reply_hash(last_txt)
@@ -290,6 +371,7 @@ async def _scan_sidebar_for_incomplete(
         now_m = gwt.time.monotonic()
         can_reload = (
             scan_round == 0
+            and not busy_map
             and not did_fresh_load
             and not matched_hint_in_round
             and (
@@ -335,8 +417,13 @@ async def _prepare_explicit_chat(
     chat_id: str | None,
     require_incomplete_reply: bool,
     gwt: Any,
+    *,
+    context_hints: list[str] | None = None,
+    prompt: str | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Validate an explicit (or non-incomplete-check) target chat before flushing the continue prompt."""
+    if not chat_id:
+        chat_id = _extract_chat_id_from_prompt(prompt)
     for pg in await gwt._rank_gemini_pages(browser):
         if chat_id and gwt._extract_chat_id(pg.url) == chat_id and await gwt._is_page_busy_streaming(pg):
             ctx.audit.add(
@@ -364,14 +451,34 @@ async def _prepare_explicit_chat(
         return None, risk
 
     target_cid: str | None = None
+    prompt_clean = (prompt or "").strip()
+    match_terms = _prompt_match_terms(prompt_clean, context_hints)
+    strict_match = bool(context_hints) or bool(prompt_clean and prompt_clean != "继续")
     if not chat_id:
         sidebar = await gwt._read_sidebar_chats(page, limit=12)
         registered_cids = {str(rec.get("chatId") or "") for rec in gwt._load_sessions() if rec.get("chatId")}
-        for item in sidebar:
+        cur_cid = gwt._extract_chat_id(getattr(page, "url", "") or "")
+        ordered_sidebar = list(sidebar)
+        if cur_cid:
+            for i, it in enumerate(ordered_sidebar):
+                if it.get("chatId") == cur_cid and i > 0:
+                    ordered_sidebar.insert(0, ordered_sidebar.pop(i))
+                    break
+        for item in ordered_sidebar:
             cand_cid = item.get("chatId") or ""
             cand_title = (item.get("title") or "").strip()
             if not cand_cid or cand_cid in registered_cids or cand_title.startswith("↳ [子|") or "· [" in cand_title:
                 continue
+            if strict_match and match_terms and _matches_hints(cand_title, match_terms):
+                if gwt._extract_chat_id(page.url) != cand_cid:
+                    await gwt._switch_chat_spa(page, cand_cid)
+                    await gwt.asyncio.sleep(0.8)
+                if not await gwt._chat_uses_gwb_connector(page):
+                    continue
+                if await gwt._is_page_busy_streaming(page) or await gwt._has_pending_permission_prompt(page):
+                    continue
+                target_cid = cand_cid
+                break
             if gwt._extract_chat_id(page.url) != cand_cid:
                 await gwt._switch_chat_spa(page, cand_cid)
                 await gwt.asyncio.sleep(0.8)
@@ -379,8 +486,24 @@ async def _prepare_explicit_chat(
                 continue
             if await gwt._is_page_busy_streaming(page) or await gwt._has_pending_permission_prompt(page):
                 continue
+            if strict_match:
+                chat_ctx = await gwt._read_chat_context_text(page)
+                if not match_terms or not (
+                    _matches_hints(cand_title, match_terms) or (chat_ctx and _matches_hints(chat_ctx, match_terms))
+                ):
+                    continue
             target_cid = cand_cid
             break
+    if not target_cid and not chat_id and strict_match:
+        ctx.audit.add(
+            "auto_continue",
+            "auto_continue_skip",
+            {"terms": match_terms},
+            False,
+            "chat_id_required_unmatched",
+            event="auto_continue_skip",
+        )
+        return None, {"ok": False, "skipped": "chat_id_required_unmatched"}
     if not target_cid:
         target_cid = await _resolve_active_main_chat_id(page, chat_id)
     if not target_cid:
@@ -449,7 +572,13 @@ async def trigger_auto_continue(
                         )
                     else:
                         target_cid, early = await _prepare_explicit_chat(
-                            ctx, browser, chat_id, require_incomplete_reply, gwt
+                            ctx,
+                            browser,
+                            chat_id,
+                            require_incomplete_reply,
+                            gwt,
+                            context_hints=hints,
+                            prompt=prompt,
                         )
                     if early is not None:
                         return early
@@ -519,6 +648,13 @@ async def _handle_auto_continue(ctx: AppContext, args: dict, cdp_url: str, launc
         raise ToolError("DelaySec must be between 1 and 120")
     chat_id = str(args.get("ChatId") or "").strip() or None
     prompt = str(args.get("Prompt") or "").strip() or None
+    if not chat_id:
+        chat_id = _extract_chat_id_from_prompt(prompt)
+    if not chat_id:
+        bound_cid = getattr(ctx, "_last_bound_chat_id", None)
+        bound_ts = float(getattr(ctx, "_last_bound_chat_ts", 0.0) or 0.0)
+        if isinstance(bound_cid, str) and bound_cid.strip() and (gwt.time.monotonic() - bound_ts) <= 600.0:
+            chat_id = bound_cid.strip()
 
     async def _run() -> None:
         cur_delay = float(delay_s)

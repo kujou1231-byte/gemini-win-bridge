@@ -35,6 +35,7 @@ def _run_ps(script: str) -> str:
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
         capture_output=True,
         timeout=20,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     stdout = decode_output(proc.stdout or b"")
     stderr = decode_output(proc.stderr or b"")

@@ -107,7 +107,7 @@ def fake_bin(tmp_path, monkeypatch):
         (d / f"{name}.cmd").write_text(
             f'@"{sys.executable}" "%~dp0\\{script}.py" %*\r\n'
             "@exit %ERRORLEVEL%\r\n",
-            encoding="utf-8",
+            encoding="mbcs" if sys.platform == "win32" else "utf-8",
         )
     monkeypatch.setenv(
         "PATH", str(d) + os.pathsep + os.environ["SystemRoot"] + r"\System32"

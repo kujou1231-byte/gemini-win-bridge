@@ -42,6 +42,7 @@ def _run_git(cwd: Path, args: list[str], *, check: bool = True) -> subprocess.Co
         encoding="utf-8",
         errors="replace",
         timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()

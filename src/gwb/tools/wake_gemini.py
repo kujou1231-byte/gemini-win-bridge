@@ -31,6 +31,7 @@ def _collect_context(cmd: str) -> str:
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd],
         capture_output=True,
         timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     out = decode_output((proc.stdout or b"") or (proc.stderr or b"")).strip()
     return out[:6000]

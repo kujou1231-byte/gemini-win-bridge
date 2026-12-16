@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import subprocess
 import sys
 
 from gwb.commands.signals import hard_kill, send_graceful
@@ -139,6 +140,7 @@ async def _kill_tree(proc) -> None:
             "/F",
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         await killer.wait()
         # See :func:`dispose`: the killer's own transport must not

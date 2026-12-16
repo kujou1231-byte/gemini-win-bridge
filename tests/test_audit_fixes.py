@@ -1178,3 +1178,292 @@ async def test_explicit_auto_continue_retries_after_still_generating_and_driver_
     )
     await asyncio.wait_for(spawned[-1], timeout=5.0)
     assert seen_delays == [5.0]
+
+
+async def test_explicit_auto_continue_without_chat_id_blocks_wrong_chat_and_matches_topic(
+    ws, tmp_path, monkeypatch
+):
+    import asyncio
+
+    class FakePage:
+        def __init__(self, url: str):
+            self.url = url
+
+        async def evaluate(self, _expr: str):
+            return True
+
+        async def goto(self, url: str, **_kwargs):
+            self.url = url
+
+        async def reload(self, **_kwargs):
+            return None
+
+    class FakeBrowser:
+        def __init__(self, pages):
+            self._pages = pages
+
+        async def close(self):
+            return None
+
+    class FakePW:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    page = FakePage("https://gemini.google.com/u/1/app/6024f3fb390ccef0")
+    sidebar = [{"chatId": "6024f3fb390ccef0", "title": "【主对话】毛选长视频自动化"}]
+    contexts = {
+        "6024f3fb390ccef0": "正在渲染毛选V11 24章分镜与FFmpeg",
+        "692affcd4d258bc8": "Alpha挖矿自动化评估 GBR DEU",
+    }
+    flushed = []
+
+    async def fake_connect(_p, _cdp_url, _launch):
+        return FakeBrowser([page])
+
+    async def fake_flush(chat_id, sender, body, **_kw):
+        flushed.append((chat_id, body))
+        return {"chatId": chat_id, "coalescedCount": 1}
+
+    monkeypatch.setattr(gemini_web_tools, "async_playwright", lambda: FakePW())
+    monkeypatch.setattr(gemini_web_tools.browser_tools, "_connect_cdp", fake_connect)
+    monkeypatch.setattr(gemini_web_tools.browser_tools, "_all_pages", lambda b: b._pages)
+    monkeypatch.setattr(gemini_web_tools, "_read_sidebar_chats", lambda _pg, limit=12: asyncio.sleep(0, result=sidebar))
+    monkeypatch.setattr(gemini_web_tools, "_chat_uses_gwb_connector", lambda _pg: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(gemini_web_tools, "_is_page_busy_streaming", lambda _pg: asyncio.sleep(0, result=False))
+    monkeypatch.setattr(gemini_web_tools, "_has_pending_permission_prompt", lambda _pg: asyncio.sleep(0, result=False))
+    monkeypatch.setattr(gemini_web_tools, "_wait_idle_before_send", lambda _pg, timeout_s=45.0: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(
+        gemini_web_tools,
+        "_read_chat_context_text",
+        lambda pg: asyncio.sleep(0, result=contexts.get(gemini_web_tools._extract_chat_id(pg.url) or "", "")),
+    )
+    monkeypatch.setattr(gemini_web_tools, "enqueue_and_flush_main_chat", fake_flush)
+
+    ctx = _make_ctx(ws, tmp_path)
+    res_block = await gemini_web_tools.trigger_auto_continue(
+        ctx,
+        chat_id=None,
+        prompt="继续执行Alpha挖矿主控首轮闭环",
+        delay_s=0,
+        require_incomplete_reply=False,
+    )
+    assert res_block["ok"] is False
+    assert res_block["skipped"] == "chat_id_required_unmatched"
+    assert flushed == []
+
+    sidebar.append({"chatId": "692affcd4d258bc8", "title": "【主对话】Alpha挖矿自动化评估"})
+    res_hit = await gemini_web_tools.trigger_auto_continue(
+        ctx,
+        chat_id=None,
+        prompt="继续执行Alpha挖矿主控首轮闭环",
+        delay_s=0,
+        require_incomplete_reply=False,
+    )
+    assert res_hit["sent"] is True
+    assert res_hit["chatId"] == "692affcd4d258bc8"
+    assert flushed == [("692affcd4d258bc8", "继续执行Alpha挖矿主控首轮闭环")]
+
+
+async def test_scan_sidebar_blocks_hints_fallback_and_matches_chat_context(ws, tmp_path, monkeypatch):
+    import asyncio
+
+    class FakePage:
+        def __init__(self, url: str):
+            self.url = url
+
+        async def evaluate(self, _expr: str):
+            return True
+
+        async def goto(self, url: str, **_kwargs):
+            self.url = url
+
+        async def reload(self, **_kwargs):
+            return None
+
+    class FakeBrowser:
+        def __init__(self, pages):
+            self._pages = pages
+
+        async def close(self):
+            return None
+
+    class FakePW:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    gemini_web_tools._AUTO_CONTINUED_REPLY_HASH.clear()
+    gemini_web_tools._LAST_SIDEBAR_RELOAD_AT = 0.0
+    page = FakePage("https://gemini.google.com/u/1/app/6024f3fb390ccef0")
+    sidebar = [
+        {"chatId": "6024f3fb390ccef0", "title": "【主对话】毛选长视频"},
+        {"chatId": "692affcd4d258bc8", "title": "【主对话】量化任务"},
+    ]
+    replies = {
+        "6024f3fb390ccef0": "本轮工具调用已用尽，请回复继续。",
+        "692affcd4d258bc8": "已汇总完毕，本轮配额已耗尽。",
+    }
+    contexts = {
+        "6024f3fb390ccef0": "D:\\gemini\\bilibili_maoxuan_longform",
+        "692affcd4d258bc8": "D:\\AIWorker\\research_gbr_deu\\miner_24h_daemon.py",
+    }
+    flushed = []
+
+    async def fake_connect(_p, _cdp_url, _launch):
+        return FakeBrowser([page])
+
+    async def fake_flush(chat_id, sender, body, **_kw):
+        flushed.append(chat_id)
+        return {"chatId": chat_id, "coalescedCount": 1}
+
+    monkeypatch.setattr(gemini_web_tools, "async_playwright", lambda: FakePW())
+    monkeypatch.setattr(gemini_web_tools.browser_tools, "_connect_cdp", fake_connect)
+    monkeypatch.setattr(gemini_web_tools.browser_tools, "_all_pages", lambda b: b._pages)
+    monkeypatch.setattr(gemini_web_tools, "_wait_sidebar_chats", lambda _pg, limit=12, timeout_s=90.0: asyncio.sleep(0, result=sidebar))
+    monkeypatch.setattr(gemini_web_tools, "_read_sidebar_chats", lambda _pg, limit=12: asyncio.sleep(0, result=sidebar))
+    monkeypatch.setattr(gemini_web_tools, "_chat_uses_gwb_connector", lambda _pg: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(gemini_web_tools, "_is_generating", lambda _pg: asyncio.sleep(0, result=False))
+    monkeypatch.setattr(gemini_web_tools, "_has_pending_permission_prompt", lambda _pg: asyncio.sleep(0, result=False))
+    monkeypatch.setattr(
+        gemini_web_tools,
+        "_wait_last_response_text",
+        lambda pg, **_kw: asyncio.sleep(0, result=replies.get(gemini_web_tools._extract_chat_id(pg.url) or "", "")),
+    )
+    monkeypatch.setattr(
+        gemini_web_tools,
+        "_read_chat_context_text",
+        lambda pg: asyncio.sleep(0, result=contexts.get(gemini_web_tools._extract_chat_id(pg.url) or "", "")),
+    )
+    monkeypatch.setattr(gemini_web_tools, "enqueue_and_flush_main_chat", fake_flush)
+
+    ctx = _make_ctx(ws, tmp_path)
+    res = await gemini_web_tools.trigger_auto_continue(
+        ctx,
+        delay_s=0,
+        require_incomplete_reply=True,
+        context_hints=["AIWorker", "research_gbr_deu"],
+        allow_unmatched_fallback=True,
+    )
+    assert res["sent"] is True
+    assert res["chatId"] == "692affcd4d258bc8"
+    assert flushed == ["692affcd4d258bc8"]
+
+    flushed.clear()
+    contexts["692affcd4d258bc8"] = "completely_unrelated"
+    res2 = await gemini_web_tools.trigger_auto_continue(
+        ctx,
+        delay_s=0,
+        require_incomplete_reply=True,
+        context_hints=["AIWorker", "research_gbr_deu"],
+        allow_unmatched_fallback=True,
+    )
+    assert res2.get("sent") is not True
+    assert flushed == []
+
+
+async def test_dispatcher_binds_chat_id_cancels_dupes_and_disables_fallback_with_waited(ws, tmp_path, monkeypatch):
+    import asyncio
+    import types
+    from gwb.tools import dispatcher as dispatcher_mod
+    from gwb.tools.dispatcher import text
+
+    monkeypatch.setattr(dispatcher_mod, "TURN_AUTO_CONTINUE_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(dispatcher_mod, "TURN_BG_POLL_S", 0.01)
+
+    ctx = _make_ctx(ws, tmp_path)
+    ctx.config.auto_continue_on_turn_limit = True
+    ex = types.SimpleNamespace(id="e-alpha", status="running")
+    ctx.executions = types.SimpleNamespace(get=lambda i: ex if i == "e-alpha" else None)
+
+    async def ok_handler(_ctx, _args):
+        return [text("ok")]
+
+    async def exec_handler(_ctx, _args):
+        return [text('{"execution_id": "e-alpha", "status": "running"}')]
+
+    disp = Dispatcher(
+        ctx,
+        {"gemini_web_agents": ok_handler, "execute": exec_handler, "read_file": ok_handler},
+    )
+    calls = []
+
+    async def fake_auto(_ctx, *, delay_s=0.0, require_incomplete_reply=True, context_hints=None, allow_unmatched_fallback=False, chat_id=None, prompt=None):
+        calls.append({"chat_id": chat_id, "fallback": allow_unmatched_fallback, "prompt": prompt})
+        if prompt and len(calls) < 3:
+            return {"ok": False, "skipped": "no_main_chat"}
+        return {"ok": True, "sent": True, "chatId": chat_id or "c-fallback"}
+
+    disp._auto_continue_fn = fake_auto
+
+    await disp.call("read_file", {"Path": str(ws / "miner.py")})
+    await disp.call("gemini_web_agents", {"Action": "tag_main", "ChatId": "692affcd4d258bc8"})
+    await disp.call("execute", {})
+    await asyncio.sleep(0.05)
+    ex.status = "done"
+    await disp._auto_task
+
+    assert calls
+    assert all(c["chat_id"] == "692affcd4d258bc8" for c in calls)
+    assert all(c["fallback"] is False for c in calls)
+
+    gate = asyncio.Event()
+
+    async def slow_auto(_ctx, **_kw):
+        await gate.wait()
+        return {"ok": True, "sent": True, "chatId": "692affcd4d258bc8"}
+
+    disp._auto_continue_fn = slow_auto
+    await disp.call("read_file", {"Path": str(ws / "miner.py")})
+    pending_task = disp._auto_task
+    assert pending_task is not None and not pending_task.done()
+    await disp.call("gemini_web_agents", {"Action": "auto_continue", "ChatId": "692affcd4d258bc8"})
+    await asyncio.sleep(0)
+    assert pending_task.cancelled()
+
+
+async def test_wait_idle_before_send_does_not_reload_on_old_complete_or_brief_busy(monkeypatch):
+    import asyncio
+
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(_sec, result=None):
+        return result
+
+    class BusyPage:
+        def __init__(self, stuck_result):
+            self.url = "https://gemini.google.com/u/1/app/692affcd4d258bc8"
+            self.reloaded = 0
+            self._stuck_result = stuck_result
+
+        async def evaluate(self, _expr: str):
+            return self._stuck_result
+
+        async def reload(self, **_kwargs):
+            self.reloaded += 1
+
+    pg = BusyPage({"stuck": False, "len": 120})
+    monkeypatch.setattr(gemini_web_tools, "_is_generating", lambda _pg: real_sleep(0, result=True))
+    monkeypatch.setattr(gemini_web_tools.asyncio, "sleep", fast_sleep)
+
+    ok = await gemini_web_tools._wait_idle_before_send(pg, timeout_s=0.05)
+    assert ok is False
+    assert pg.reloaded == 0
+
+    pg2 = BusyPage({"stuck": True, "len": 120})
+    gemini_web_tools._LAST_STUCK_RELOAD_AT = 0.0
+    ticks = 0
+
+    async def fake_gen(_pg):
+        nonlocal ticks
+        ticks += 1
+        return ticks <= 3
+
+    monkeypatch.setattr(gemini_web_tools, "_is_generating", fake_gen)
+    ok2 = await gemini_web_tools._wait_idle_before_send(pg2, timeout_s=1.0)
+    assert ok2 is True
+    assert pg2.reloaded == 0

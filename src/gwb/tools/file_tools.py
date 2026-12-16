@@ -376,6 +376,7 @@ async def _project_summary(ctx: AppContext, args: dict) -> list[dict]:
                 text=True,
                 timeout=5,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode == 0:
                 git_status = (proc.stdout or "").strip()

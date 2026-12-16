@@ -80,6 +80,7 @@ def _detect_language() -> str:
             capture_output=True,
             text=True,
             timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return "en"
@@ -175,6 +176,7 @@ def secure_dir(path: Path) -> None:
             ],
             check=True,
             capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     else:
         path.chmod(0o700)

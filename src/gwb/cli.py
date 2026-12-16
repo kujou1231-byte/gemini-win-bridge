@@ -786,6 +786,7 @@ def _tailscale_url() -> str | None:
             text=True,
             timeout=15,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return None

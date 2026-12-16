@@ -349,6 +349,24 @@ def _iter_autopilot_step_args(args: dict) -> list[dict]:
     return out
 
 
+def _extract_explicit_chat_id(name: str, args: dict) -> str | None:
+    """Extract an explicit Gemini Web chat id from direct or autopilot tool arguments."""
+    if not isinstance(args, dict):
+        return None
+    for src in (args, *_iter_autopilot_step_args(args)):
+        for key in ("ChatId", "chatId", "MainChatId", "mainChatId"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        if name == "gemini_web_agents" or src.get("Tool") == "gemini_web_agents":
+            prompt_val = src.get("Prompt") or src.get("prompt")
+            if isinstance(prompt_val, str):
+                m = re.search(r"(?:ChatId|chat_id|MainChatId)\s*[:=]\s*([A-Za-z0-9_-]{6,})", prompt_val)
+                if m:
+                    return m.group(1)
+    return None
+
+
 def _extract_turn_hints(args: dict) -> list[str]:
     """Extract compact path/identifier hints from tool args for matching target web chat."""
     if not isinstance(args, dict):
@@ -409,6 +427,7 @@ class _TurnState:
         self.hints: list[str] = []
         self.waiting: list = []
         self.hops = 0
+        self.chat_id: str | None = None
         self.task: asyncio.Task | None = None
 
 
@@ -446,6 +465,7 @@ class Dispatcher:
         pending: bool,
         hints: list[str] | None = None,
         bucket_key: str | None = None,
+        chat_id: str | None = None,
     ) -> None:
         # Persisted per project bucket so parallel web chats never overwrite each other's pending state.
         try:
@@ -465,8 +485,12 @@ class Dispatcher:
             now = time.time()
             bkey = bucket_key or self._cur_key
             cur_hints = list(hints) if hints is not None else list(self._turn_hints)
+            cur_cid = chat_id if chat_id is not None else getattr(self._turns.get(bkey, self._cur), "chat_id", None)
             if pending:
-                buckets[bkey] = {"pending": True, "last_call_wall": now, "hints": cur_hints}
+                entry = {"pending": True, "last_call_wall": now, "hints": cur_hints}
+                if cur_cid:
+                    entry["chatId"] = cur_cid
+                buckets[bkey] = entry
             else:
                 buckets.pop(bkey, None)
             if buckets:
@@ -513,6 +537,8 @@ class Dispatcher:
                     continue
                 st = self._turns.setdefault(str(bkey), _TurnState())
                 st.hints = [h for h in entry.get("hints") or [] if isinstance(h, str)][-12:]
+                raw_cid = entry.get("chatId")
+                st.chat_id = str(raw_cid).strip() if isinstance(raw_cid, str) and raw_cid.strip() else None
                 self._cur = st
                 self._cur_key = str(bkey)
                 self._schedule_auto_continue(bucket_key=str(bkey))
@@ -551,7 +577,8 @@ class Dispatcher:
         if st.task is not None and not st.task.done():
             st.task.cancel()
         hints_snapshot = list(st.hints)
-        self._save_pending(True, hints_snapshot, bucket_key=bkey)
+        chat_id_snapshot = st.chat_id
+        self._save_pending(True, hints_snapshot, bucket_key=bkey, chat_id=chat_id_snapshot)
 
         async def _runner() -> None:
             cancelled = False
@@ -569,11 +596,14 @@ class Dispatcher:
                     fn = gemini_web_tools.trigger_auto_continue
                 kwargs: dict = {"require_incomplete_reply": True}
                 supports_fallback = False
+                latest_cid = st.chat_id or chat_id_snapshot
                 try:
                     sig = inspect.signature(fn)
                     any_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
                     if "context_hints" in sig.parameters or any_kw:
                         kwargs["context_hints"] = hints_snapshot
+                    if latest_cid and ("chat_id" in sig.parameters or any_kw):
+                        kwargs["chat_id"] = latest_cid
                     if "allow_unmatched_fallback" in sig.parameters or any_kw:
                         supports_fallback = True
                     if waited and ("prompt" in sig.parameters or any_kw):
@@ -593,8 +623,23 @@ class Dispatcher:
                     delay = next_delay if next_delay is not None else TURN_AUTO_CONTINUE_RETRY_DELAYS_S[idx]
                     next_delay = None
                     call_kwargs = dict(kwargs)
+                    cur_cid = st.chat_id or chat_id_snapshot
+                    if cur_cid and "chat_id" in call_kwargs:
+                        call_kwargs["chat_id"] = cur_cid
+                    elif cur_cid and "chat_id" not in call_kwargs:
+                        try:
+                            sig = inspect.signature(fn)
+                            any_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                            if "chat_id" in sig.parameters or any_kw:
+                                call_kwargs["chat_id"] = cur_cid
+                        except (TypeError, ValueError):
+                            pass
                     if supports_fallback:
-                        call_kwargs["allow_unmatched_fallback"] = idx == len(TURN_AUTO_CONTINUE_RETRY_DELAYS_S) - 1
+                        call_kwargs["allow_unmatched_fallback"] = (
+                            (not hints_snapshot)
+                            and (not waited)
+                            and (idx == len(TURN_AUTO_CONTINUE_RETRY_DELAYS_S) - 1)
+                        )
                     res = await fn(self._ctx, delay_s=delay, **call_kwargs)
                     if isinstance(res, dict) and res.get("sent"):
                         st.hops += 1
@@ -606,7 +651,12 @@ class Dispatcher:
                         busy_retries += 1
                         next_delay = 15.0
                         continue
-                    if skipped in ("emergency_readonly", "captcha_cooldown", "awaiting_user_permission") or (
+                    if skipped in (
+                        "emergency_readonly",
+                        "captcha_cooldown",
+                        "awaiting_user_permission",
+                        "chat_id_required_unmatched",
+                    ) or (
                         isinstance(skipped, str) and skipped.startswith(("captcha:", "risk:", "not_logged_in"))
                     ):
                         return
@@ -693,12 +743,25 @@ class Dispatcher:
             or self._ctx.config.emergency_readonly
         ):
             return
+        explicit_cid = _extract_explicit_chat_id(name, call_args)
+        if explicit_cid:
+            try:
+                setattr(self._ctx, "_last_bound_chat_id", explicit_cid)
+                setattr(self._ctx, "_last_bound_chat_ts", time.monotonic())
+            except Exception:
+                pass
         if (
             name == "gemini_web_agents"
             and str(call_args.get("Action") or "").strip().lower() == "auto_continue"
         ):
             if self._auto_task is not None and not self._auto_task.done():
                 self._auto_task.cancel()
+            if explicit_cid:
+                for bkey_other, st_other in list(self._turns.items()):
+                    if st_other.chat_id == explicit_cid:
+                        if st_other.task is not None and not st_other.task.done():
+                            st_other.task.cancel()
+                        self._save_pending(False, [], bucket_key=bkey_other, chat_id=explicit_cid)
             return
 
         ws_key = self._turn_bucket_for_args(name, call_args)
@@ -706,6 +769,11 @@ class Dispatcher:
             self._cur = self._turns.setdefault(ws_key, _TurnState())
             self._cur_key = ws_key
         now = time.monotonic()
+        if explicit_cid:
+            self._cur.chat_id = explicit_cid
+            for st_other in self._turns.values():
+                if st_other is not self._cur and st_other.chat_id is None and (now - st_other.last_ts) <= 90.0:
+                    st_other.chat_id = explicit_cid
         if self._turn_last_ts > 0.0:
             gap = now - self._turn_last_ts
             if gap > 600.0:

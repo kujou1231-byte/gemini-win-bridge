@@ -278,6 +278,7 @@ def _probe_media(path: str) -> dict:
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return json.loads(proc.stdout)
@@ -346,6 +347,7 @@ def _media_blocks(path: str, ext: str, size: int) -> list[dict]:
                     ],
                     capture_output=True,
                     timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if proc.returncode == 0 and os.path.isfile(out_img):
                     raw = open(out_img, "rb").read()

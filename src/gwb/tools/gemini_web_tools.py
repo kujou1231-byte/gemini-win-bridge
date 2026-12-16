@@ -67,6 +67,9 @@ _RISK_COOLDOWN_UNTIL: float = 0.0
 _RISK_COOLDOWN_S = 180.0
 _LAST_SIDEBAR_RELOAD_AT: float = 0.0
 _SIDEBAR_RELOAD_COOLDOWN_S = 600.0
+_LAST_STUCK_RELOAD_AT: float = 0.0
+_STUCK_RELOAD_COOLDOWN_S = 120.0
+_STUCK_COMPLETE_CONFIRM_TICKS = 15
 
 
 def _is_reusable_blank_url(url: str | None) -> bool:
@@ -391,28 +394,64 @@ async def _read_chat_context_text(page: Page) -> str:
 
 async def _wait_idle_before_send(page: Page, timeout_s: float = 45.0) -> bool:
     """Ensure the chat is not currently generating before appending a follow-up message."""
+    global _LAST_STUCK_RELOAD_AT
     deadline = time.monotonic() + timeout_s
     stable_idle = 0
+    stuck_ticks = 0
+    prev_stuck_len = -1
     while time.monotonic() < deadline:
         if not await _is_generating(page):
             stable_idle += 1
+            stuck_ticks = 0
             if stable_idle >= 3:
                 return True
         else:
             stable_idle = 0
             try:
-                stuck_state = await page.evaluate(
+                stuck_info = await page.evaluate(
                     """() => {
                         const mrs = document.querySelectorAll('model-response');
-                        if (!mrs.length) return '';
-                        return mrs[mrs.length - 1].querySelector('.response-footer.complete') ? 'STUCK_COMPLETE' : '';
+                        if (!mrs.length) return null;
+                        const last = mrs[mrs.length - 1];
+                        const uqs = document.querySelectorAll('user-query');
+                        if (uqs.length) {
+                            const lastUq = uqs[uqs.length - 1];
+                            if (!(lastUq.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                                return { stuck: false, len: 0 };
+                            }
+                        }
+                        if (!last.querySelector('.response-footer.complete')) {
+                            return { stuck: false, len: (last.innerText || '').length };
+                        }
+                        const activeSel = 'mat-progress-spinner, .thinking-indicator, [aria-label*="Thinking"], [aria-label*="思考"], model-thoughts, [class*="thinking"], [class*="loading"], [class*="pending"]';
+                        for (const el of last.querySelectorAll(activeSel)) {
+                            const r = el.getBoundingClientRect();
+                            const st = window.getComputedStyle(el);
+                            if (r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden') {
+                                return { stuck: false, len: (last.innerText || '').length };
+                            }
+                        }
+                        return { stuck: true, len: (last.innerText || '').length };
                     }"""
                 )
             except Exception:
-                stuck_state = ""
-            if stuck_state == "STUCK_COMPLETE":
+                stuck_info = None
+            is_stuck = isinstance(stuck_info, dict) and bool(stuck_info.get("stuck"))
+            cur_len = int(stuck_info.get("len") or 0) if isinstance(stuck_info, dict) else -1
+            if is_stuck and cur_len == prev_stuck_len:
+                stuck_ticks += 1
+            else:
+                stuck_ticks = 1 if is_stuck else 0
+                prev_stuck_len = cur_len
+            now_m = time.monotonic()
+            can_reload = (
+                stuck_ticks >= _STUCK_COMPLETE_CONFIRM_TICKS
+                and (_LAST_STUCK_RELOAD_AT == 0.0 or (now_m - _LAST_STUCK_RELOAD_AT) >= _STUCK_RELOAD_COOLDOWN_S)
+            )
+            if can_reload:
                 try:
                     await _safe_reload(page, timeout_ms=25000)
+                    _LAST_STUCK_RELOAD_AT = time.monotonic()
                     await asyncio.sleep(1.5)
                 except Exception:
                     pass
@@ -739,8 +778,21 @@ async def _switch_chat_spa(page: Page, chat_id: str | None) -> None:
         switched = False
         try:
             await _ensure_sidebar_open(page)
-            link = page.locator(f'a[href*="/app/{chat_id}"]').first
-            await link.click(timeout=2000)
+            link = page.locator(f'a[href*="/app/{chat_id}"], [href*="/app/{chat_id}"]').first
+            try:
+                await link.click(timeout=2000)
+            except Exception:
+                await page.evaluate(
+                    """(cid) => {
+                        const els = Array.from(document.querySelectorAll('a[href*="/app/"], [href*="/app/"]'));
+                        const hit = els.find(el => (el.getAttribute('href') || '').includes('/app/' + cid));
+                        if (!hit) return false;
+                        hit.scrollIntoView({block: 'center'});
+                        hit.click();
+                        return true;
+                    }""",
+                    chat_id,
+                )
             for _ in range(10):
                 await asyncio.sleep(0.3)
                 if _extract_chat_id(getattr(page, "url", "") or "") == chat_id:
@@ -1499,8 +1551,13 @@ async def _handle_followup(args: dict, cdp_url: str, launch_edge: bool) -> list[
                     page = await _get_or_create_primary_page(browser, chat_id=chat_id)
                     if cleanup_extra_tabs:
                         await _close_extra_tabs(browser, page)
-                    dest = target_url or f"{GEMINI_APP_URL}/{chat_id}"
-                    if (chat_id and _extract_chat_id(page.url) != chat_id) or (
+                    base_url = _app_base_url(page.url, GEMINI_APP_URL)
+                    dest = target_url or f"{base_url}/{chat_id}"
+                    if chat_id and not target_url and "gemini.google.com" in (page.url or "").lower():
+                        if _extract_chat_id(page.url) != chat_id:
+                            await _switch_chat_spa(page, chat_id)
+                            await asyncio.sleep(0.8)
+                    elif (chat_id and _extract_chat_id(page.url) != chat_id) or (
                         target_url and page.url != target_url
                     ):
                         await _safe_goto(page, dest, timeout_ms=30000)
@@ -1528,15 +1585,20 @@ async def _handle_switch(args: dict, cdp_url: str, launch_edge: bool) -> list[di
     if not new_chat and not chat_id and not target_url:
         raise ToolError("Action=switch requires ChatId, Url, or NewChat=true")
 
-    dest = GEMINI_APP_URL if new_chat else (target_url or f"{GEMINI_APP_URL}/{chat_id}")
     async with CDP_PAGE_LOCK:
         async with async_playwright() as p:
             browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
             try:
-                page = await _get_or_create_primary_page(browser)
+                page = await _get_or_create_primary_page(browser, chat_id=chat_id)
                 closed = await _close_extra_tabs(browser, page) if close_extra else 0
-                await _safe_goto(page, dest, timeout_ms=30000)
-                await asyncio.sleep(1.2)
+                base_url = _app_base_url(page.url, GEMINI_APP_URL)
+                dest = base_url if new_chat else (target_url or f"{base_url}/{chat_id}")
+                if not target_url and "gemini.google.com" in (page.url or "").lower():
+                    await _switch_chat_spa(page, None if new_chat else chat_id)
+                    await asyncio.sleep(0.8)
+                else:
+                    await _safe_goto(page, dest, timeout_ms=30000)
+                    await asyncio.sleep(1.2)
                 _raise_if_issue(await _page_state_issue(page))
                 cur_cid = _extract_chat_id(page.url) or ""
                 return [
@@ -1678,10 +1740,13 @@ async def _handle_tag_main(args: dict, cdp_url: str, launch_edge: bool) -> list[
         async with async_playwright() as p:
             browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
             try:
-                page = await _get_or_create_primary_page(browser)
+                page = await _get_or_create_primary_page(browser, chat_id=chat_id)
                 if "gemini.google.com" not in (page.url or "").lower():
                     await _safe_goto(page, f"{GEMINI_APP_URL}/{chat_id}", timeout_ms=30000)
                     await asyncio.sleep(1.2)
+                elif _extract_chat_id(page.url) != chat_id:
+                    await _switch_chat_spa(page, chat_id)
+                    await asyncio.sleep(0.8)
                 title = await _ensure_main_chat_prefix(page, chat_id)
                 return [
                     text(

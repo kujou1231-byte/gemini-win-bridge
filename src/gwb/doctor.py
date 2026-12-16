@@ -165,6 +165,7 @@ def _check_config_dir() -> Check:
                 ["icacls", str(directory)],
                 capture_output=True,
                 timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, subprocess.SubprocessError):
             proc = None
