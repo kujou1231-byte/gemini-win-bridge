@@ -61,7 +61,18 @@ _ALPHA_ALLOWED_KEYS = frozenset(
         "reason",
         "rationale",
         "bug_reports",
+        "step1_enum_jobs",
+        "step2_remedy_jobs",
+        "distilled_learnings",
     }
+)
+_STEP1_ENUM_ALLOWED_KEYS = frozenset(
+    {"region", "universe", "dataset", "limit", "neutralization", "probe_mode"}
+)
+_STEP2_REMEDY_ALLOWED_KEYS = frozenset({"alpha_id", "mode"})
+_STEP2_REMEDY_MODES = frozenset({"auto", "step2", "ablate", "cross_universe"})
+_DISTILLED_LEARNING_ALLOWED_KEYS = frozenset(
+    {"scope", "region", "dataset", "pattern_type", "kind", "summary", "lesson", "evidence", "source"}
 )
 _BUG_REPORT_ALLOWED_KEYS = frozenset(
     {"component", "severity", "title", "symptom", "evidence", "files", "suspected_files"}
@@ -102,10 +113,64 @@ def _is_valid_bug_report(item: Any) -> bool:
     return bool(title_or_symptom)
 
 
+def _is_valid_step1_enum_job(item: Any) -> bool:
+    if not isinstance(item, dict) or not set(item).issubset(_STEP1_ENUM_ALLOWED_KEYS):
+        return False
+    region = item.get("region")
+    universe = item.get("universe")
+    dataset = item.get("dataset")
+    if not isinstance(region, str) or region not in _ALPHA_REGIONS:
+        return False
+    if not isinstance(universe, str) or not universe.strip():
+        return False
+    if not isinstance(dataset, str) or not dataset.strip():
+        return False
+    if "limit" in item:
+        lim = item["limit"]
+        if isinstance(lim, bool) or not isinstance(lim, int) or not (1 <= lim <= 120):
+            return False
+    if "neutralization" in item and not isinstance(item["neutralization"], str):
+        return False
+    if "probe_mode" in item and not isinstance(item["probe_mode"], bool):
+        return False
+    return True
+
+
+def _is_valid_step2_remedy_job(item: Any) -> bool:
+    if isinstance(item, str):
+        return bool(item.strip())
+    if not isinstance(item, dict) or not set(item).issubset(_STEP2_REMEDY_ALLOWED_KEYS):
+        return False
+    alpha_id = item.get("alpha_id")
+    if not isinstance(alpha_id, str) or not alpha_id.strip():
+        return False
+    if "mode" in item:
+        mode = item["mode"]
+        if not isinstance(mode, str) or mode not in _STEP2_REMEDY_MODES:
+            return False
+    return True
+
+
+def _is_valid_distilled_learning(item: Any) -> bool:
+    if isinstance(item, str):
+        return bool(item.strip()) and len(item) <= 500
+    if not isinstance(item, dict) or not set(item).issubset(_DISTILLED_LEARNING_ALLOWED_KEYS):
+        return False
+    for key in _DISTILLED_LEARNING_ALLOWED_KEYS:
+        if key in item and not isinstance(item[key], str):
+            return False
+    summary_or_lesson = str(item.get("summary") or "").strip() or str(item.get("lesson") or "").strip()
+    return bool(summary_or_lesson)
+
+
 def _validate_alpha_advice(data: Any) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         return None
-    if data.get("region") not in _ALPHA_REGIONS or data.get("focus") not in _ALPHA_FOCUSES:
+    region = data.get("region")
+    focus = data.get("focus")
+    if not isinstance(region, str) or region not in _ALPHA_REGIONS:
+        return None
+    if not isinstance(focus, str) or focus not in _ALPHA_FOCUSES:
         return None
     if not set(data).issubset(_ALPHA_ALLOWED_KEYS):
         return None
@@ -128,6 +193,26 @@ def _validate_alpha_advice(data: Any) -> dict[str, Any] | None:
     if "bug_reports" in data:
         bugs = data["bug_reports"]
         if not isinstance(bugs, list) or len(bugs) > 10 or not all(_is_valid_bug_report(b) for b in bugs):
+            return None
+    if "step1_enum_jobs" in data:
+        jobs = data["step1_enum_jobs"]
+        if not isinstance(jobs, list) or len(jobs) > 8 or not all(_is_valid_step1_enum_job(j) for j in jobs):
+            return None
+    if "step2_remedy_jobs" in data:
+        remedies = data["step2_remedy_jobs"]
+        if (
+            not isinstance(remedies, list)
+            or len(remedies) > 12
+            or not all(_is_valid_step2_remedy_job(r) for r in remedies)
+        ):
+            return None
+    if "distilled_learnings" in data:
+        learnings = data["distilled_learnings"]
+        if (
+            not isinstance(learnings, list)
+            or len(learnings) > 10
+            or not all(_is_valid_distilled_learning(item) for item in learnings)
+        ):
             return None
     return data
 
@@ -188,6 +273,28 @@ def _normalize_bug_report(item: str | dict[str, Any]) -> tuple[str, str, str, st
                         files.append(fs)
     fp = f"{comp}:{re.sub(r'\s+', ' ', title.strip().lower())[:80]}"
     return fp, comp, sev, title, symptom, evidence, files, explicit_sev
+
+
+def _atomic_write_text(target: Path, payload: str) -> None:
+    """Write text atomically to target with Windows PermissionError retry."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f"{target.name}.{os.getpid()}.{os.urandom(2).hex()}.tmp")
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        for attempt in range(10):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _persist_alpha_bug_reports(advice: dict[str, Any], report_dir: Path) -> int:
@@ -274,24 +381,131 @@ def _persist_alpha_bug_reports(advice: dict[str, Any], report_dir: Path) -> int:
         for rec, raw in entries
     ]
     payload = "\n".join(lines) + "\n"
-    tmp_path = target.with_name(f"{target.name}.{os.getpid()}.{os.urandom(2).hex()}.tmp")
-    try:
-        tmp_path.write_text(payload, encoding="utf-8")
-        for attempt in range(10):
-            try:
-                os.replace(tmp_path, target)
-                break
-            except PermissionError:
-                if attempt == 9:
-                    raise
-                time.sleep(0.05)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    _atomic_write_text(target, payload)
     return persisted
+
+
+_DISTILLED_LEARNINGS_CAP = 120
+
+
+def _distilled_learning_dedup_key(rec: dict[str, Any]) -> tuple[str, str, str, str]:
+    scope = str(rec.get("scope") or "").strip().upper()
+    dataset = str(rec.get("dataset") or "").strip().lower()
+    pattern_type = str(rec.get("pattern_type") or "").strip().upper()
+    summary = re.sub(r"\s+", " ", str(rec.get("summary") or "").strip().lower())[:100]
+    return (scope, dataset, pattern_type, summary)
+
+
+def _normalize_distilled_learning(
+    item: str | dict[str, Any], default_scope: str, now_str: str
+) -> dict[str, str]:
+    if isinstance(item, str):
+        return {
+            "source": "gemini-watchdog",
+            "scope": default_scope,
+            "dataset": "",
+            "pattern_type": "DATASET_INSIGHT",
+            "summary": item.strip(),
+            "evidence": "",
+            "recorded_at": now_str,
+        }
+    scope = str(item.get("scope") or item.get("region") or "").strip().upper() or default_scope
+    dataset = str(item.get("dataset") or "").strip()
+    pattern_type = (
+        str(item.get("pattern_type") or item.get("kind") or "").strip().upper() or "DATASET_INSIGHT"
+    )
+    raw_summary = str(item.get("summary") or "").strip()
+    raw_lesson = str(item.get("lesson") or "").strip()
+    summary = raw_summary or raw_lesson
+    evidence = str(item.get("evidence") or "").strip()
+    if not evidence and raw_summary and raw_lesson and raw_lesson != raw_summary:
+        evidence = raw_lesson
+    source = str(item.get("source") or "").strip() or "gemini-watchdog"
+    return {
+        "source": source,
+        "scope": scope,
+        "dataset": dataset,
+        "pattern_type": pattern_type,
+        "summary": summary,
+        "evidence": evidence,
+        "recorded_at": now_str,
+    }
+
+
+def _persist_alpha_distilled_learnings(advice: dict[str, Any], report_dir: Path) -> int:
+    """Idempotently merge distilled_learnings into sibling notebook_alpha_bridge/verified_learnings.json."""
+    items = advice.get("distilled_learnings")
+    if not isinstance(items, list) or not items:
+        return 0
+
+    bridge_dir = Path(report_dir).parent / "notebook_alpha_bridge"
+    target = bridge_dir / "verified_learnings.json"
+    dirty_flag = bridge_dir / "learnings_dirty.json"
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    store: dict[str, Any] = {}
+    if target.is_file():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                store = dict(loaded)
+        except ValueError:
+            store = {}
+
+    if "verified_champions" not in store:
+        store["verified_champions"] = []
+    if "dead_ends" not in store:
+        store["dead_ends"] = []
+    if "exhausted_seed_ids" not in store:
+        store["exhausted_seed_ids"] = []
+    if "rule_corrections" not in store:
+        store["rule_corrections"] = []
+
+    raw_insights = store.get("distilled_insights")
+    insights: list[dict[str, Any]] = (
+        [dict(x) for x in raw_insights if isinstance(x, dict)]
+        if isinstance(raw_insights, list)
+        else []
+    )
+    seen = {_distilled_learning_dedup_key(rec) for rec in insights}
+
+    default_scope = str(advice.get("region") or "").strip().upper() or "GLOBAL"
+    added = 0
+    for item in items:
+        if not _is_valid_distilled_learning(item):
+            continue
+        rec = _normalize_distilled_learning(item, default_scope, now_str)
+        key = _distilled_learning_dedup_key(rec)
+        if key in seen:
+            continue
+        seen.add(key)
+        insights.append(rec)
+        added += 1
+
+    if added == 0:
+        return 0
+
+    if len(insights) > _DISTILLED_LEARNINGS_CAP:
+        insights = insights[-_DISTILLED_LEARNINGS_CAP:]
+
+    store["updated_at"] = now_str
+    store["distilled_insights"] = insights
+    _atomic_write_text(target, json.dumps(store, ensure_ascii=False, indent=2) + "\n")
+    _atomic_write_text(
+        dirty_flag,
+        json.dumps(
+            {
+                "dirty": True,
+                "updated_at": now_str,
+                "added": added,
+                "source": "gemini-watchdog",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+    )
+    return added
 
 
 _JOB_LOCKS_DIR = "wake-jobs"
@@ -550,6 +764,9 @@ async def run_wake_job(name: str) -> Path:
                 persisted = _persist_alpha_bug_reports(advice, report_dir)
                 if persisted > 0:
                     note(f"persisted {persisted} bug_report(s)")
+                persisted_learnings = _persist_alpha_distilled_learnings(advice, report_dir)
+                if persisted_learnings > 0:
+                    note(f"persisted {persisted_learnings} distilled_learning(s)")
             path = report_dir / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.md"
             path.write_text("# Gemini Task verified\n\n" + reply + "\n", encoding="utf-8")
             return path
