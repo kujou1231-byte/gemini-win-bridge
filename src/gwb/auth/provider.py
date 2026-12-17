@@ -64,8 +64,12 @@ PENDING_TTL = CODE_TTL
 ACCESS_TTL = 3600
 #: Seconds a refresh token is valid (30 days).
 REFRESH_TTL = 30 * 86400
-#: Seconds a rotated refresh token stays valid for concurrent Google RPC nodes.
-REFRESH_CONCURRENCY_GRACE_S = 60.0
+#: Seconds a rotated refresh token stays valid for distributed Google RPC nodes.
+REFRESH_CONCURRENCY_GRACE_S = 86400.0
+#: Seconds a replaced Google access token stays valid for in-flight /mcp & DELETE cleanup.
+ACCESS_CONCURRENCY_GRACE_S = 600.0
+#: Maximum persisted rotated-grace records kept in memory and tokens.dat.
+MAX_ROTATED_GRACE = 64
 #: Caps on unauthenticated OAuth in-memory/disk growth.
 MAX_PENDING_AUTHS = 128
 MAX_REGISTERED_CLIENTS = 100
@@ -169,6 +173,8 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
         self._refresh_resource: dict[str, str | None] = {}
         #: old_refresh_token -> (client_id, old_scopes, issued_pair, grace_expires_at)
         self._rotated_grace: dict[str, tuple[str, list[str], OAuthToken, float]] = {}
+        #: old_refresh_token -> resource URL preserved if grace must re-issue a pair
+        self._rotated_resource: dict[str, str | None] = {}
         self._issuer: str | None = None
         self._tokens_existed_on_disk = bool(self.tokens_path and self.tokens_path.exists())
         self._auth_mtime_ns: int | None = self._read_auth_mtime_ns()
@@ -193,8 +199,18 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
         self._refresh_access.clear()
         self._refresh_resource.clear()
         self._rotated_grace.clear()
+        self._rotated_resource.clear()
         self._codes.clear()
         self._pending.clear()
+
+    def _prune_rotated_grace(self, now: float) -> None:
+        for old_k in [k for k, (_, _, _, g_exp) in self._rotated_grace.items() if g_exp < now]:
+            self._rotated_grace.pop(old_k, None)
+            self._rotated_resource.pop(old_k, None)
+        while len(self._rotated_grace) > MAX_ROTATED_GRACE:
+            oldest = min(self._rotated_grace.items(), key=lambda item: item[1][3])[0]
+            self._rotated_grace.pop(oldest, None)
+            self._rotated_resource.pop(oldest, None)
 
     def sync_external_revocation(self) -> None:
         """Drop in-memory tokens immediately if `gwb password` rotated auth.json or deleted tokens.dat."""
@@ -323,6 +339,8 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
                 self._refresh = {}
                 self._refresh_access = {}
                 self._refresh_resource = {}
+                self._rotated_grace = {}
+                self._rotated_resource = {}
                 return
             now = time.time()
             access: dict[str, AccessToken] = {}
@@ -351,10 +369,29 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
                 for k, v in raw_rr.items()
                 if str(k) in refresh
             }
+            rotated_grace: dict[str, tuple[str, list[str], OAuthToken, float]] = {}
+            rotated_resource: dict[str, str | None] = {}
+            for rec in data.get("rotated_grace") or []:
+                old_tok = str(rec["old_token"])
+                g_exp = float(rec["expires_at"])
+                if g_exp < now:
+                    continue
+                rotated_grace[old_tok] = (
+                    str(rec["client_id"]),
+                    [str(s) for s in rec["scopes"]],
+                    OAuthToken.model_validate(rec["pair"]),
+                    g_exp,
+                )
+                rotated_resource[old_tok] = (
+                    str(rec["resource"]) if rec.get("resource") is not None else None
+                )
             self._access = access
             self._refresh = refresh
             self._refresh_access = refresh_access
             self._refresh_resource = refresh_resource
+            self._rotated_grace = rotated_grace
+            self._rotated_resource = rotated_resource
+            self._prune_rotated_grace(now)
         except (OSError, ValueError, KeyError, TypeError, ValidationError, DPAPIError):
             logging.getLogger(__name__).warning(
                 "tokens.dat at %s is unreadable; starting with no persisted tokens",
@@ -364,6 +401,8 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
             self._refresh = {}
             self._refresh_access = {}
             self._refresh_resource = {}
+            self._rotated_grace = {}
+            self._rotated_resource = {}
 
     def save_tokens(self) -> None:
         """Persist active access/refresh tokens encrypted with Windows DPAPI."""
@@ -398,6 +437,18 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
                     for k, v in self._refresh_resource.items()
                     if k in self._refresh
                 },
+                "rotated_grace": [
+                    {
+                        "old_token": old_tok,
+                        "client_id": g_cid,
+                        "scopes": g_scopes,
+                        "pair": g_pair.model_dump(mode="json"),
+                        "expires_at": g_exp,
+                        "resource": self._rotated_resource.get(old_tok),
+                    }
+                    for old_tok, (g_cid, g_scopes, g_pair, g_exp) in self._rotated_grace.items()
+                    if g_exp >= now
+                ],
             },
             separators=(",", ":"),
             ensure_ascii=False,
@@ -565,6 +616,7 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
                     return _refresh_view(refresh_token, g_cid, g_scopes, g_exp)
                 if g_exp < time.time():
                     self._rotated_grace.pop(refresh_token, None)
+                    self._rotated_resource.pop(refresh_token, None)
             return None
         client_id, scopes, expires_at = record
         if client_id != client.client_id or expires_at < time.time():
@@ -586,21 +638,27 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
         token = str(refresh_token)
         self.sync_external_revocation()
         now = time.time()
-        for old_k in [k for k, (_, _, _, g_exp) in self._rotated_grace.items() if g_exp < now]:
-            self._rotated_grace.pop(old_k, None)
+        self._prune_rotated_grace(now)
 
         record = self._refresh.get(token)
         if record is None:
             grace = self._rotated_grace.get(token)
             if grace is not None and grace[3] >= now and grace[0] == client.client_id and _is_distributed_google_client(client):
-                _, g_old_scopes, g_pair, _ = grace
+                _, g_old_scopes, g_pair, g_exp = grace
                 req_scopes = list(scopes) if scopes else list(g_old_scopes)
                 if any(scope not in g_old_scopes for scope in req_scopes):
                     raise TokenError(
                         "invalid_scope",
                         "cannot request a scope the refresh token does not carry",
                     )
-                return g_pair
+                return self._resolve_google_grace_pair(
+                    token, client.client_id, req_scopes, g_old_scopes, g_pair, g_exp, now
+                )
+            logging.getLogger(__name__).warning(
+                "OAuth refresh rejected (invalid_grant): client=%s token=%s...",
+                client.client_id[:8],
+                token[:10],
+            )
             raise TokenError("invalid_grant", "refresh token does not exist")
         client_id, old_scopes, _ = record
         new_scopes = list(scopes) if scopes else list(old_scopes)
@@ -619,7 +677,7 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
 
         if _is_distributed_google_client(client):
             if old_access is not None and old_access in self._access:
-                grace_exp = int(now + REFRESH_CONCURRENCY_GRACE_S)
+                grace_exp = int(now + ACCESS_CONCURRENCY_GRACE_S)
                 cur_exp = self._access[old_access].expires_at
                 self._access[old_access].expires_at = min(cur_exp, grace_exp) if cur_exp is not None else grace_exp
             self._refresh.pop(token, None)
@@ -636,6 +694,79 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
         self._revoke_refresh(token)
         return self._issue_pair(client_id, new_scopes, resource)
 
+    def _resolve_google_grace_pair(
+        self,
+        token: str,
+        client_id: str,
+        req_scopes: list[str],
+        old_scopes: list[str],
+        g_pair: OAuthToken,
+        g_exp: float,
+        now: float,
+    ) -> OAuthToken:
+        """Serve the active pair for a delayed Google worker, or refresh if near/past expiry."""
+        cur_pair = g_pair
+        cur_resource = self._rotated_resource.get(token)
+        seen = {token}
+        while cur_pair.refresh_token in self._rotated_grace and cur_pair.refresh_token not in seen:
+            nxt = self._rotated_grace[cur_pair.refresh_token]
+            if nxt[3] < now or nxt[0] != client_id:
+                break
+            seen.add(cur_pair.refresh_token)
+            cur_tok = cur_pair.refresh_token
+            cur_pair = nxt[2]
+            if cur_tok in self._rotated_resource:
+                cur_resource = self._rotated_resource[cur_tok]
+
+        active_access = self._access.get(cur_pair.access_token)
+        if active_access is not None and active_access.resource is not None:
+            cur_resource = active_access.resource
+        elif cur_pair.refresh_token in self._refresh_resource:
+            cur_resource = self._refresh_resource.get(cur_pair.refresh_token)
+
+        cur_scopes = cur_pair.scope.split() if cur_pair.scope else list(old_scopes)
+        if (
+            active_access is not None
+            and (active_access.expires_at is None or active_access.expires_at - now > 300)
+            and set(req_scopes) == set(cur_scopes)
+        ):
+            logging.getLogger(__name__).info(
+                "OAuth refresh grace hit (reuse active pair): client=%s token=%s...",
+                client_id[:8],
+                token[:10],
+            )
+            return cur_pair
+
+        # Active pair expired/near-expiry or scope narrowed: rotate tail safely without invalidating callers.
+        tail_rt = cur_pair.refresh_token
+        tail_rec = self._refresh.pop(tail_rt, None)
+        tail_access = self._refresh_access.pop(tail_rt, None)
+        if tail_rt in self._refresh_resource:
+            cur_resource = self._refresh_resource.pop(tail_rt, cur_resource)
+        if tail_access is not None and tail_access in self._access:
+            grace_exp = int(now + ACCESS_CONCURRENCY_GRACE_S)
+            cur_exp = self._access[tail_access].expires_at
+            self._access[tail_access].expires_at = min(cur_exp, grace_exp) if cur_exp is not None else grace_exp
+        tail_scopes = tail_rec[1] if tail_rec is not None else cur_scopes
+        pre_grace = (
+            (tail_rt, list(tail_scopes), now + REFRESH_CONCURRENCY_GRACE_S)
+            if tail_rt != token
+            else None
+        )
+        new_pair = self._issue_pair(
+            client_id, req_scopes, cur_resource, pre_grace=pre_grace, save=False
+        )
+        self._rotated_grace[token] = (client_id, list(old_scopes), new_pair, g_exp)
+        self._rotated_resource[token] = cur_resource
+        self._prune_rotated_grace(now)
+        self.save_tokens()
+        logging.getLogger(__name__).info(
+            "OAuth refresh grace hit (minted fresh pair): client=%s token=%s...",
+            client_id[:8],
+            token[:10],
+        )
+        return new_pair
+
     # --- revocation / verification ---------------------------------------------
 
     async def revoke_token(self, token) -> None:
@@ -646,25 +777,45 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
         string — or the :class:`_RefreshToken` view of it) revokes both
         itself and the access token issued alongside it.
         """
+        dead_access: set[str] = set()
+        dead_refresh: set[str] = set()
         if isinstance(token, AccessToken):
-            for k in [
-                old_tok
-                for old_tok, (_, _, pair, _) in self._rotated_grace.items()
-                if pair.access_token == token.token
-            ]:
-                self._rotated_grace.pop(k, None)
-            if self._access.pop(token.token, None) is not None:
-                self.save_tokens()
-            return
-        value = str(token)
-        for k in [
-            old_tok
-            for old_tok, (_, _, pair, _) in self._rotated_grace.items()
-            if old_tok == value or pair.refresh_token == value or pair.access_token == value
-        ]:
-            self._rotated_grace.pop(k, None)
-        if value in self._refresh:
-            self._revoke_refresh(value)
+            dead_access.add(token.token)
+        else:
+            dead_refresh.add(str(token))
+
+        changed = True
+        while changed:
+            changed = False
+            for old_tok, (_, _, g_pair, _) in self._rotated_grace.items():
+                hit_forward = old_tok in dead_refresh
+                hit_backward = (
+                    g_pair.refresh_token in dead_refresh
+                    or g_pair.access_token in dead_access
+                )
+                if hit_forward or hit_backward:
+                    if old_tok not in dead_refresh:
+                        dead_refresh.add(old_tok)
+                        changed = True
+                    if g_pair.refresh_token not in dead_refresh:
+                        dead_refresh.add(g_pair.refresh_token)
+                        changed = True
+                    if g_pair.access_token not in dead_access:
+                        dead_access.add(g_pair.access_token)
+                        changed = True
+
+        removed = False
+        for old_tok in dead_refresh:
+            if self._rotated_grace.pop(old_tok, None) is not None:
+                removed = True
+            self._rotated_resource.pop(old_tok, None)
+            if old_tok in self._refresh:
+                self._revoke_refresh(old_tok)
+                removed = True
+        for acc_tok in dead_access:
+            if self._access.pop(acc_tok, None) is not None:
+                removed = True
+        if removed:
             self.save_tokens()
 
     def revoke_client(self, client_id: str) -> bool:
@@ -672,6 +823,7 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
         removed = self._clients.pop(client_id, None) is not None
         for k in [k for k, (g_cid, _, _, _) in self._rotated_grace.items() if g_cid == client_id]:
             self._rotated_grace.pop(k, None)
+            self._rotated_resource.pop(k, None)
         for tok in [k for k, v in self._access.items() if v.client_id == client_id]:
             self._access.pop(tok, None)
             removed = True
@@ -716,6 +868,7 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
         resource: str | None,
         *,
         pre_grace: tuple[str, list[str], float] | None = None,
+        save: bool = True,
     ) -> OAuthToken:
         """Mint one access/refresh pair and remember their kinship."""
         self.sync_external_revocation()
@@ -741,6 +894,12 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
         )
         if pre_grace is not None:
             old_tok, old_scopes, grace_exp = pre_grace
-            self._rotated_grace[old_tok] = (client_id, old_scopes, pair, grace_exp)
-        self.save_tokens()
+            post_now = time.time()
+            # Ensure DPAPI/save latency never shrinks the concurrency grace window.
+            effective_exp = max(grace_exp, post_now + REFRESH_CONCURRENCY_GRACE_S)
+            self._rotated_grace[old_tok] = (client_id, old_scopes, pair, effective_exp)
+            self._rotated_resource[old_tok] = resource
+            self._prune_rotated_grace(post_now)
+        if save:
+            self.save_tokens()
         return pair
