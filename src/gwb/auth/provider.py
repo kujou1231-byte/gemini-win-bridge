@@ -29,6 +29,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import AnyUrl, ValidationError
 
@@ -69,7 +70,7 @@ REFRESH_CONCURRENCY_GRACE_S = 86400.0
 #: Seconds a replaced Google access token stays valid for in-flight /mcp & DELETE cleanup.
 ACCESS_CONCURRENCY_GRACE_S = 600.0
 #: Maximum persisted rotated-grace records kept in memory and tokens.dat.
-MAX_ROTATED_GRACE = 64
+MAX_ROTATED_GRACE = 512
 #: Caps on unauthenticated OAuth in-memory/disk growth.
 MAX_PENDING_AUTHS = 128
 MAX_REGISTERED_CLIENTS = 100
@@ -79,10 +80,18 @@ _ALLOWED_GRANTS = frozenset({"authorization_code", "refresh_token"})
 
 
 def _is_distributed_google_client(client: OAuthClientInformationFull) -> bool:
-    return any(
-        "googleusercontent.com" in str(u).lower()
-        for u in (client.redirect_uris or [])
-    )
+    for uri in client.redirect_uris or []:
+        parsed = urlsplit(str(uri))
+        if parsed.scheme.lower() not in {"http", "https"}:
+            continue
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if (
+            host in {"googleusercontent.com", "google.com"}
+            or host.endswith(".googleusercontent.com")
+            or host.endswith(".google.com")
+        ):
+            return True
+    return False
 
 
 def _new_token() -> str:
@@ -660,7 +669,7 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
                 token[:10],
             )
             raise TokenError("invalid_grant", "refresh token does not exist")
-        client_id, old_scopes, _ = record
+        client_id, old_scopes, expires_at = record
         new_scopes = list(scopes) if scopes else list(old_scopes)
         if any(scope not in old_scopes for scope in new_scopes):
             raise TokenError(
@@ -687,7 +696,11 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
                 client_id,
                 new_scopes,
                 resource,
-                pre_grace=(token, list(old_scopes), now + REFRESH_CONCURRENCY_GRACE_S),
+                pre_grace=(
+                    token,
+                    list(old_scopes),
+                    max(expires_at, now + REFRESH_CONCURRENCY_GRACE_S),
+                ),
             )
             return new_pair
 
@@ -724,12 +737,17 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
         elif cur_pair.refresh_token in self._refresh_resource:
             cur_resource = self._refresh_resource.get(cur_pair.refresh_token)
 
+        new_g_exp = max(g_exp, now + REFRESH_TTL)
         cur_scopes = cur_pair.scope.split() if cur_pair.scope else list(old_scopes)
         if (
             active_access is not None
             and (active_access.expires_at is None or active_access.expires_at - now > 300)
             and set(req_scopes) == set(cur_scopes)
         ):
+            if new_g_exp > g_exp:
+                self._rotated_grace[token] = (client_id, list(old_scopes), g_pair, new_g_exp)
+                self._prune_rotated_grace(now)
+                self.save_tokens()
             logging.getLogger(__name__).info(
                 "OAuth refresh grace hit (reuse active pair): client=%s token=%s...",
                 client_id[:8],
@@ -748,15 +766,16 @@ class BridgeProvider(OAuthAuthorizationServerProvider[AuthorizationCode, str, Ac
             cur_exp = self._access[tail_access].expires_at
             self._access[tail_access].expires_at = min(cur_exp, grace_exp) if cur_exp is not None else grace_exp
         tail_scopes = tail_rec[1] if tail_rec is not None else cur_scopes
+        tail_exp = tail_rec[2] if tail_rec is not None else new_g_exp
         pre_grace = (
-            (tail_rt, list(tail_scopes), now + REFRESH_CONCURRENCY_GRACE_S)
+            (tail_rt, list(tail_scopes), max(tail_exp, now + REFRESH_CONCURRENCY_GRACE_S))
             if tail_rt != token
             else None
         )
         new_pair = self._issue_pair(
             client_id, req_scopes, cur_resource, pre_grace=pre_grace, save=False
         )
-        self._rotated_grace[token] = (client_id, list(old_scopes), new_pair, g_exp)
+        self._rotated_grace[token] = (client_id, list(old_scopes), new_pair, new_g_exp)
         self._rotated_resource[token] = cur_resource
         self._prune_rotated_grace(now)
         self.save_tokens()

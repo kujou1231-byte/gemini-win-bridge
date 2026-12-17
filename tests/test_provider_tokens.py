@@ -327,3 +327,121 @@ async def test_google_grace_persists_across_reload_and_refreshes_expired_chain(t
             await p2.exchange_refresh_token(g_client, dead_rt, ["gemini-win-bridge"])
         assert exc.value.error == "invalid_grant"
 
+
+def test_is_distributed_google_client_strict_host_matching():
+    from gwb.auth.provider import _is_distributed_google_client
+
+    def _client_with(uri: str) -> OAuthClientInformationFull:
+        return OAuthClientInformationFull(
+            client_id="c-test",
+            redirect_uris=[uri],
+            grant_types=["authorization_code", "refresh_token"],
+            scope="gemini-win-bridge",
+        )
+
+    for ok_uri in (
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1",
+        "https://googleusercontent.com/cb",
+        "https://gemini.google.com/u/1/app",
+        "https://google.com/cb",
+        "https://SUB.GOOGLE.COM.:8443/cb",
+    ):
+        assert _is_distributed_google_client(_client_with(ok_uri)) is True, ok_uri
+
+    for bad_uri in (
+        "https://evilgoogleusercontent.com/cb",
+        "https://evilgoogle.com/cb",
+        "https://google.com.evil.org/cb",
+        "https://example.com/cb?next=https://google.com",
+        "https://googleusercontent.com@evil.com/cb",
+        "custom://google.com/cb",
+    ):
+        assert _is_distributed_google_client(_client_with(bad_uri)) is False, bad_uri
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1",
+        "https://gemini.google.com/cb",
+    ],
+)
+async def test_google_grace_survives_past_24h_and_slides_to_30d(tmp_path, monkeypatch, redirect_uri):
+    import gwb.auth.provider as provider_mod
+    from gwb.auth.provider import (
+        MAX_ROTATED_GRACE,
+        REFRESH_CONCURRENCY_GRACE_S,
+        REFRESH_TTL,
+    )
+
+    assert MAX_ROTATED_GRACE == 512
+
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(provider_mod.time, "time", lambda: clock[0])
+
+    clients_path = tmp_path / "clients.json"
+    tokens_path = tmp_path / "tokens.dat"
+    p1 = BridgeProvider(clients_path, tokens_path)
+    g_client = OAuthClientInformationFull(
+        client_id="g-client-30d",
+        redirect_uris=[redirect_uri],
+        grant_types=["authorization_code", "refresh_token"],
+        scope="gemini-win-bridge",
+    )
+    p1._clients[g_client.client_id] = g_client
+    p1.save_clients()
+
+    t0 = clock[0]
+    pair0 = p1._issue_pair(g_client.client_id, ["gemini-win-bridge"], "https://bridge.example.com/mcp")
+    r0 = pair0.refresh_token
+
+    # Node A refreshes after 30 minutes -> grace must keep original 30-day expiry (~t0 + REFRESH_TTL).
+    clock[0] = t0 + 1800.0
+    pair1 = await p1.exchange_refresh_token(
+        g_client, await p1.load_refresh_token(g_client, r0), ["gemini-win-bridge"]
+    )
+    assert pair1.refresh_token != r0
+    assert p1._rotated_grace[r0][3] == pytest.approx(t0 + REFRESH_TTL, abs=5.0)
+    assert p1._rotated_grace[r0][3] > clock[0] + REFRESH_CONCURRENCY_GRACE_S
+
+    # Advance past 24 hours (e.g. 26h) and reload provider from tokens.dat.
+    clock[0] = t0 + REFRESH_CONCURRENCY_GRACE_S + 7200.0
+    p2 = BridgeProvider(clients_path, tokens_path)
+    loaded_r0 = await p2.load_refresh_token(g_client, r0)
+    assert loaded_r0 == r0
+
+    # Concurrent delayed Node B hits grace refresh >24h later -> must succeed & slide g_exp to ~now + 30d.
+    pair2 = await p2.exchange_refresh_token(g_client, loaded_r0, ["gemini-win-bridge"])
+    assert pair2.access_token != pair1.access_token
+    assert pair2.refresh_token != pair1.refresh_token
+    acc2 = await p2.load_access_token(pair2.access_token)
+    assert acc2 is not None
+    assert acc2.resource == "https://bridge.example.com/mcp"
+    assert p2._rotated_grace[r0][3] >= clock[0] + REFRESH_TTL - 1.0
+    assert p2._rotated_grace[pair1.refresh_token][3] >= t0 + 1800.0 + REFRESH_TTL - 1.0
+
+    # Delayed Node C hits reuse-active-pair branch 2 minutes later -> also slides g_exp forward.
+    clock[0] += 120.0
+    reused = await p2.exchange_refresh_token(
+        g_client, await p2.load_refresh_token(g_client, r0), ["gemini-win-bridge"]
+    )
+    assert reused.access_token == pair2.access_token
+    assert p2._rotated_grace[r0][3] >= clock[0] + REFRESH_TTL - 1.0
+
+    # Persisted sliding expiry survives provider restart.
+    p3 = BridgeProvider(clients_path, tokens_path)
+    assert p3._rotated_grace[r0][3] >= clock[0] + REFRESH_TTL - 1.0
+
+
+def test_rotated_grace_cap_is_512(tmp_path):
+    p = BridgeProvider(tmp_path / "clients.json", tmp_path / "tokens.dat")
+    pair = p._issue_pair("c1", ["gemini-win-bridge"], None, save=False)
+    now = time.time()
+    for i in range(600):
+        p._rotated_grace[f"old-{i}"] = ("c1", ["gemini-win-bridge"], pair, now + 1000 + i)
+    p._prune_rotated_grace(now)
+    assert len(p._rotated_grace) == 512
+    assert "old-0" not in p._rotated_grace
+    assert "old-599" in p._rotated_grace
+

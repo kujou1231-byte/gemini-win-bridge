@@ -23,6 +23,7 @@ def test_step1_enum_jobs_validation_and_roundtrip():
                 "limit": 24,
                 "neutralization": "INDUSTRY",
                 "probe_mode": True,
+                "quick_mode": True,
             },
             {
                 "region": "GLB",
@@ -37,6 +38,7 @@ def test_step1_enum_jobs_validation_and_roundtrip():
                 "limit": 120,
                 "neutralization": "",
                 "probe_mode": False,
+                "quick_mode": False,
             },
         ],
     }
@@ -76,6 +78,9 @@ def test_step1_enum_jobs_validation_and_roundtrip():
         [{"region": "DEU", "universe": "TOP500", "dataset": "analyst7", "limit": "24"}],
         [{"region": "DEU", "universe": "TOP500", "dataset": "analyst7", "neutralization": 123}],
         [{"region": "DEU", "universe": "TOP500", "dataset": "analyst7", "probe_mode": "true"}],
+        [{"region": "DEU", "universe": "TOP500", "dataset": "analyst7", "quick_mode": "true"}],
+        [{"region": "DEU", "universe": "TOP500", "dataset": "analyst7", "quick_mode": 1}],
+        [{"region": "DEU", "universe": "TOP500", "dataset": "analyst7", "quick_mode": None}],
         [{"region": "DEU", "universe": "TOP500", "dataset": "analyst7", "extra": 1}],
     ]
     for bad in invalid_jobs:

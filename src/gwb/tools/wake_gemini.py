@@ -67,7 +67,7 @@ _ALPHA_ALLOWED_KEYS = frozenset(
     }
 )
 _STEP1_ENUM_ALLOWED_KEYS = frozenset(
-    {"region", "universe", "dataset", "limit", "neutralization", "probe_mode"}
+    {"region", "universe", "dataset", "limit", "neutralization", "probe_mode", "quick_mode"}
 )
 _STEP2_REMEDY_ALLOWED_KEYS = frozenset({"alpha_id", "mode"})
 _STEP2_REMEDY_MODES = frozenset({"auto", "step2", "ablate", "cross_universe"})
@@ -132,6 +132,8 @@ def _is_valid_step1_enum_job(item: Any) -> bool:
     if "neutralization" in item and not isinstance(item["neutralization"], str):
         return False
     if "probe_mode" in item and not isinstance(item["probe_mode"], bool):
+        return False
+    if "quick_mode" in item and not isinstance(item["quick_mode"], bool):
         return False
     return True
 
