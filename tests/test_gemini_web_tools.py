@@ -1871,6 +1871,25 @@ async def test_extract_last_response_task_containers_and_no_stale_fallback():
     )
     assert await gemini_web_tools._extract_last_response(pg_standalone) == (1, "等待用户确认继续")
 
+    # Case 4: Collapsed luminous <code-block><pre style="display:none"> merges hidden JSON
+    class HiddenCodeNode(FakeNode):
+        def __init__(self, txt: str, hidden_blocks: list[str]):
+            super().__init__(txt=txt)
+            self._hidden_blocks = hidden_blocks
+
+        async def evaluate(self, _expr: str):
+            return self._hidden_blocks
+
+    collapsed_mr = FakeNode(
+        children={
+            ".markdown": [HiddenCodeNode("分析完成\n\nJSON", ['{"region":"DEU","focus":"coverage"}'])]
+        }
+    )
+    pg_collapsed = FakeDOMPage({"model-response": [collapsed_mr]})
+    cnt4, txt4 = await gemini_web_tools._extract_last_response(pg_collapsed)
+    assert cnt4 == 1
+    assert '{"region":"DEU","focus":"coverage"}' in txt4
+
 
 async def test_task_mode_flag_in_run_parallel_and_followup(ws, tmp_path, monkeypatch):
     disp = Dispatcher(_make_ctx(ws, tmp_path), HANDLERS)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -297,6 +298,46 @@ async def _find_first_visible(page: Page, selectors: tuple[str, ...], timeout_ms
     return None
 
 
+async def _merge_hidden_codeblocks(node: Any, visible_txt: str) -> str:
+    """Include text from collapsed <pre> blocks hidden behind Task code toggles."""
+    if not hasattr(node, "evaluate"):
+        return visible_txt
+    try:
+        blocks = await node.evaluate(
+            """(el) => {
+                const seen = new Set();
+                const out = [];
+                for (const pre of el.querySelectorAll('pre')) {
+                    const t = (pre.textContent || '').trim();
+                    if (!t || seen.has(t)) continue;
+                    const cs = window.getComputedStyle(pre);
+                    const hidden = (cs && (cs.display === 'none' || cs.visibility === 'hidden'))
+                        || Boolean(pre.closest('[hidden], [aria-hidden="true"]'))
+                        || (el.getClientRects().length > 0 && pre.getClientRects().length === 0);
+                    if (hidden) {
+                        seen.add(t);
+                        out.push(t);
+                    }
+                }
+                return out;
+            }"""
+        )
+    except Exception:
+        return visible_txt
+    if not isinstance(blocks, list) or not blocks:
+        return visible_txt
+    norm_vis = "".join(visible_txt.split())
+    extras = [
+        str(b).strip()
+        for b in blocks
+        if str(b or "").strip() and "".join(str(b).split()) not in norm_vis
+    ]
+    if not extras:
+        return visible_txt
+    joined = "\n\n".join(extras)
+    return f"{visible_txt}\n{joined}".strip() if visible_txt else joined
+
+
 async def _extract_last_response(page: Page) -> tuple[int, str]:
     mr_loc = page.locator("model-response")
     try:
@@ -313,10 +354,12 @@ async def _extract_last_response(page: Page) -> tuple[int, str]:
                 except Exception:
                     continue
                 if sub_cnt > 0:
+                    sub_node = sub.nth(sub_cnt - 1)
                     try:
-                        txt = (await sub.nth(sub_cnt - 1).inner_text(timeout=3000)).strip()
+                        txt = (await sub_node.inner_text(timeout=3000)).strip()
                     except Exception:
                         txt = ""
+                    txt = await _merge_hidden_codeblocks(sub_node, txt)
                     if txt:
                         return mr_count, txt
             # Never fall back to an earlier turn's markdown when the latest model-response is still empty.
@@ -332,10 +375,12 @@ async def _extract_last_response(page: Page) -> tuple[int, str]:
         if count > 0:
             if not first_empty_count:
                 first_empty_count = count
+            resp_node = loc.nth(count - 1)
             try:
-                txt = (await loc.nth(count - 1).inner_text(timeout=3000)).strip()
+                txt = (await resp_node.inner_text(timeout=3000)).strip()
             except Exception:
                 txt = ""
+            txt = await _merge_hidden_codeblocks(resp_node, txt)
             if txt:
                 return max(count, mr_count), txt
     return max(first_empty_count, mr_count), ""
@@ -658,6 +703,11 @@ async def _send_prompt_on_page(
         if activated:
             stripped = re.sub(r"^\s*@Gemini\s+Win\s+Bridge[\s:：,，]*", "", prompt, flags=re.I)
             prompt = stripped if stripped.strip() else "继续"
+        else:
+            logging.getLogger(__name__).warning(
+                "MCP connector %r not activated in @ menu; prompt sent without host tool chip binding",
+                MCP_CONNECTOR_NAME,
+            )
     else:
         await box.click(timeout=10000)
         if hasattr(box, "inner_text") and ((await box.inner_text()) or "").strip():
