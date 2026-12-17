@@ -194,7 +194,7 @@ async def test_alpha_task_persistent_chat_reuse_and_fallback_recreate(tmp_path, 
         "enableMcp": True,
         "timeoutSec": 240,
     }
-    res1 = await wake_gemini._alpha_task("mine alpha", "http://127.0.0.1:9222", False, 480, cfg1)
+    res1 = await wake_gemini._alpha_task("mine alpha", "http://127.0.0.1:9223", False, 480, cfg1)
     assert json.loads(res1)["priority_remedy_ids"] == ["rem_42"]
     assert json.loads(res1)["stop_datasets"] == ["model25"]
     assert sent_calls == [
@@ -236,7 +236,7 @@ async def test_alpha_task_persistent_chat_reuse_and_fallback_recreate(tmp_path, 
         "enableMcp": True,
         "timeoutSec": 240,
     }
-    res2 = await wake_gemini._alpha_task("mine alpha", "http://127.0.0.1:9222", False, 480, cfg2)
+    res2 = await wake_gemini._alpha_task("mine alpha", "http://127.0.0.1:9223", False, 480, cfg2)
     assert json.loads(res2) == {"region": "GBR", "focus": "cost"}
     assert req_task_calls == [True]
     assert sent_calls == [
@@ -268,7 +268,7 @@ async def test_alpha_watchdog_run_wake_job_writes_verified_report_and_scales_mcp
                 "timeoutSec": 240,
                 "prompt": "Run alpha check",
                 "reportDir": str(report_dir),
-                "cdpUrl": "http://127.0.0.1:9222",
+                "cdpUrl": "http://127.0.0.1:9223",
                 "launchEdge": False,
             }
         ),
@@ -322,6 +322,8 @@ async def test_wake_gemini_allows_local_9223_and_rejects_non_local(monkeypatch):
         "http://192.168.1.10:9223",
         "https://127.0.0.1:9223",
         "http://127.0.0.1:8080",
+        "http://127.0.0.1:9222",
+        "http://localhost:9222",
         "http://evil.example:9222",
         "http://127.0.0.1:9223@evil.example",
         "",

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
+import logging
+import math
 import os
 import re
 import time
@@ -47,25 +50,38 @@ def _collect_context(cmd: str) -> str:
     return out[:16000]
 
 
+_ALPHA_CDP_PORT = 9223
+_ALPHA_CDP_URL = "http://127.0.0.1:9223"
 _ALPHA_REGIONS = frozenset({"DEU", "GBR", "EUR", "USA", "GLB"})
 _ALPHA_FOCUSES = frozenset({"coverage", "cost", "turnover", "orthogonal", "recent", "subuniverse"})
+_ALPHA_PRIORITIES = frozenset({"critical", "high", "medium", "normal", "low", "urgent", "p0", "p1", "p2", "p3"})
 _ALPHA_ALLOWED_KEYS = frozenset(
     {
+        "schema_version",
+        "decision_id",
+        "valid_until",
+        "priority",
         "region",
         "focus",
         "universe",
+        "target_datasets",
         "priority_remedy_ids",
         "stop_datasets",
         "remedy",
         "notes",
         "reason",
         "rationale",
+        "expected_improvement",
+        "evidence",
         "bug_reports",
         "step1_enum_jobs",
         "step2_remedy_jobs",
         "distilled_learnings",
         "kb_sync_requested",
     }
+)
+_TARGET_DATASET_ALLOWED_KEYS = frozenset(
+    {"region", "universe", "dataset", "reason", "priority", "limit"}
 )
 _STEP1_ENUM_ALLOWED_KEYS = frozenset(
     {"region", "universe", "dataset", "limit", "neutralization", "probe_mode", "quick_mode"}
@@ -82,6 +98,27 @@ _BUG_REPORT_STR_KEYS = ("component", "severity", "title", "symptom", "evidence")
 _BUG_COMPONENTS = frozenset({"brain-app", "nb-bridge", "aiworker", "gwb", "unknown"})
 _BUG_SEVERITIES = frozenset({"high", "medium", "low"})
 
+ALPHA_V2_SCHEMA_CONTRACT = (
+    "\n\n[Alpha Advice Schema v2 Contract]\n"
+    "在回复结尾仅输出一个合法的 ```json ... ``` 数据对象（严禁输出可执行脚本或命令行指令），"
+    "包含字段：`schema_version` (2), `decision_id`, `valid_until` (ISO-8601), `priority` "
+    "(critical|high|medium|normal|low), `region`, `focus`, `target_datasets`, `stop_datasets`, "
+    "`priority_remedy_ids`, `kb_sync_requested`, `expected_improvement`, `evidence`"
+    "（兼容 `universe`, `step1_enum_jobs`, `step2_remedy_jobs`, `bug_reports`, `distilled_learnings`, "
+    "`notes`, `reason`, `rationale`）。"
+)
+
+
+def _build_alpha_prompt(prompt: str, cfg: dict[str, Any] | None = None) -> str:
+    base_prompt = str(prompt or "").strip()
+    if not base_prompt:
+        return base_prompt
+    if cfg and cfg.get("appendSchemaPrompt") is False:
+        return base_prompt
+    if "schema_version" in base_prompt:
+        return base_prompt
+    return f"{base_prompt}{ALPHA_V2_SCHEMA_CONTRACT}"
+
 
 def _resolve_timeout_sec(cfg: dict[str, Any], default: int, *, enable_mcp: bool = False) -> int:
     raw = cfg.get("timeoutSec", cfg.get("TimeoutSec", default))
@@ -97,6 +134,105 @@ def _resolve_timeout_sec(cfg: dict[str, Any], default: int, *, enable_mcp: bool 
 
 def _is_valid_str_list(val: Any) -> bool:
     return isinstance(val, list) and all(isinstance(item, str) and bool(item.strip()) for item in val)
+
+
+def _is_valid_iso_or_epoch(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)):
+        return math.isfinite(val) and val > 0
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if not cleaned or len(cleaned) > 64:
+            return False
+        try:
+            datetime.fromisoformat(cleaned)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def _is_valid_priority(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return 1 <= val <= 5
+    if isinstance(val, str):
+        return val.strip().lower() in _ALPHA_PRIORITIES
+    return False
+
+
+def _is_valid_flat_dict(val: Any, *, max_keys: int = 16) -> bool:
+    if not isinstance(val, dict) or not (1 <= len(val) <= max_keys):
+        return False
+    for k, v in val.items():
+        if not isinstance(k, str) or not k.strip() or len(k) > 64:
+            return False
+        if isinstance(v, str):
+            if len(v) > 500:
+                return False
+        elif isinstance(v, bool) or isinstance(v, int):
+            continue
+        elif isinstance(v, float):
+            if not math.isfinite(v):
+                return False
+        else:
+            return False
+    return True
+
+
+def _is_valid_target_dataset(item: Any) -> bool:
+    if isinstance(item, str):
+        cleaned = item.strip()
+        return bool(cleaned) and len(cleaned) <= 128
+    if not isinstance(item, dict) or not set(item).issubset(_TARGET_DATASET_ALLOWED_KEYS):
+        return False
+    ds = item.get("dataset")
+    if not isinstance(ds, str) or not ds.strip() or len(ds.strip()) > 64:
+        return False
+    if "region" in item and (not isinstance(item["region"], str) or item["region"] not in _ALPHA_REGIONS):
+        return False
+    if "universe" in item and (not isinstance(item["universe"], str) or not item["universe"].strip()):
+        return False
+    if "reason" in item and not isinstance(item["reason"], str):
+        return False
+    if "priority" in item and not _is_valid_priority(item["priority"]):
+        return False
+    if "limit" in item:
+        lim = item["limit"]
+        if isinstance(lim, bool) or not isinstance(lim, int) or not (1 <= lim <= 120):
+            return False
+    return True
+
+
+def _is_valid_expected_improvement(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)):
+        return math.isfinite(val)
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return bool(cleaned) and len(cleaned) <= 500
+    if isinstance(val, dict):
+        return _is_valid_flat_dict(val)
+    return False
+
+
+def _is_valid_evidence(val: Any) -> bool:
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return bool(cleaned) and len(cleaned) <= 1000
+    if isinstance(val, dict):
+        return _is_valid_flat_dict(val)
+    if isinstance(val, list):
+        if len(val) > 20:
+            return False
+        return all(
+            (isinstance(x, str) and bool(x.strip()) and len(x.strip()) <= 500) or _is_valid_flat_dict(x)
+            for x in val
+        )
+    return False
 
 
 def _is_valid_bug_report(item: Any) -> bool:
@@ -169,6 +305,10 @@ def _is_valid_distilled_learning(item: Any) -> bool:
 def _validate_alpha_advice(data: Any) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         return None
+    if "schema_version" in data:
+        sv = data["schema_version"]
+        if isinstance(sv, bool) or not isinstance(sv, int) or sv not in (1, 2):
+            return None
     region = data.get("region")
     focus = data.get("focus")
     if not isinstance(region, str) or region not in _ALPHA_REGIONS:
@@ -177,8 +317,20 @@ def _validate_alpha_advice(data: Any) -> dict[str, Any] | None:
         return None
     if not set(data).issubset(_ALPHA_ALLOWED_KEYS):
         return None
+    if "decision_id" in data:
+        did = data["decision_id"]
+        if not isinstance(did, str) or not did.strip() or len(did.strip()) > 128 or "\n" in did or "\r" in did:
+            return None
+    if "valid_until" in data and not _is_valid_iso_or_epoch(data["valid_until"]):
+        return None
+    if "priority" in data and not _is_valid_priority(data["priority"]):
+        return None
     if "universe" in data and (not isinstance(data["universe"], str) or not data["universe"].strip()):
         return None
+    if "target_datasets" in data:
+        tds = data["target_datasets"]
+        if not isinstance(tds, list) or len(tds) > 24 or not all(_is_valid_target_dataset(x) for x in tds):
+            return None
     if "priority_remedy_ids" in data and not _is_valid_str_list(data["priority_remedy_ids"]):
         return None
     if "stop_datasets" in data and not _is_valid_str_list(data["stop_datasets"]):
@@ -190,6 +342,10 @@ def _validate_alpha_advice(data: Any) -> dict[str, Any] | None:
                 return None
         elif not _is_valid_str_list(rem):
             return None
+    if "expected_improvement" in data and not _is_valid_expected_improvement(data["expected_improvement"]):
+        return None
+    if "evidence" in data and not _is_valid_evidence(data["evidence"]):
+        return None
     for text_key in ("notes", "reason", "rationale"):
         if text_key in data and not isinstance(data[text_key], str):
             return None
@@ -222,7 +378,10 @@ def _validate_alpha_advice(data: Any) -> dict[str, Any] | None:
     return data
 
 
-def _parse_alpha_advice(raw_text: str) -> dict[str, Any] | None:
+_FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)(?:```|$)", re.IGNORECASE)
+
+
+def _parse_alpha_advice_strict(raw_text: str) -> dict[str, Any] | None:
     text = (raw_text or "").strip()
     if not text:
         return None
@@ -243,6 +402,164 @@ def _parse_alpha_advice(raw_text: str) -> dict[str, Any] | None:
             candidates.append(validated)
         idx = max(start + 1, end)
     return candidates[-1] if candidates else None
+
+
+def _extract_repair_candidate(raw_text: str) -> str | None:
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    fenced_blocks = [m.group(1) for m in _FENCED_BLOCK_RE.finditer(text) if "{" in m.group(1)]
+    if fenced_blocks:
+        chosen = fenced_blocks[-1]
+        first = chosen.find("{")
+        return chosen[first:] if first != -1 else None
+
+    # Locate the last plausible top-level JSON object start outside string literals.
+    in_string = False
+    escape = False
+    depth = 0
+    candidate_starts: list[int] = []
+    fallback_starts: list[int] = []
+    n = len(text)
+    for i, ch in enumerate(text):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch == "{":
+            if depth == 0:
+                fallback_starts.append(i)
+                j = i + 1
+                while j < n and text[j].isspace():
+                    j += 1
+                if j < n and text[j] in ('"', "}"):
+                    candidate_starts.append(i)
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+    if candidate_starts:
+        return text[candidate_starts[-1] :]
+    if fallback_starts:
+        return text[fallback_starts[-1] :]
+    return None
+
+
+def _repair_alpha_advice_json(raw_text: str) -> str | None:
+    """Attempt 1 deterministic structural repair: strip fences/chatter, trim trailing commas, close truncated brackets."""
+    src = _extract_repair_candidate(raw_text)
+    if not src:
+        return None
+    out: list[str] = []
+    stack: list[str] = []
+    in_string = False
+    escape = False
+
+    def _strip_trailing_comma_in_out() -> None:
+        ws_tail: list[str] = []
+        while out and out[-1].isspace():
+            ws_tail.append(out.pop())
+        if out and out[-1] == ",":
+            out.pop()
+        while ws_tail:
+            out.append(ws_tail.pop())
+
+    for ch in src:
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+        elif ch == "{":
+            stack.append("}")
+            out.append(ch)
+        elif ch == "[":
+            stack.append("]")
+            out.append(ch)
+        elif ch in ("}", "]"):
+            if ch not in stack:
+                continue
+            _strip_trailing_comma_in_out()
+            while stack and stack[-1] != ch:
+                out.append(stack.pop())
+            if stack and stack[-1] == ch:
+                stack.pop()
+                out.append(ch)
+            if not stack:
+                break
+        else:
+            out.append(ch)
+
+    if in_string:
+        if escape and out and out[-1] == "\\":
+            out.pop()
+        out.append('"')
+
+    repaired = "".join(out).rstrip()
+    while repaired.endswith(","):
+        repaired = repaired[:-1].rstrip()
+    if stack:
+        repaired = repaired + "".join(reversed(stack))
+    return repaired
+
+
+def _preserve_raw_reply(raw_text: str, raw_dir: Path) -> Path:
+    """Persist unparsed Gemini reply verbatim to disk before attempting repair."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    target = raw_dir / f"alpha-raw-{datetime.now():%Y%m%d-%H%M%S}-{os.urandom(2).hex()}.txt"
+    _atomic_write_text(target, raw_text if raw_text is not None else "")
+    return target
+
+
+def _parse_alpha_advice(
+    raw_text: str,
+    *,
+    allow_repair: bool = True,
+    raw_dump_dir: Path | None = None,
+    meta_out: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    strict = _parse_alpha_advice_strict(raw_text)
+    if strict is not None:
+        if meta_out is not None:
+            meta_out["repaired"] = False
+        return strict
+
+    if raw_dump_dir is not None and (raw_text or "").strip():
+        raw_path = _preserve_raw_reply(raw_text, raw_dump_dir)
+        if meta_out is not None:
+            meta_out["raw_path"] = str(raw_path)
+
+    if not allow_repair:
+        if meta_out is not None:
+            meta_out["repaired"] = False
+        return None
+
+    repaired_text = _repair_alpha_advice_json(raw_text)
+    if repaired_text:
+        repaired_advice = _parse_alpha_advice_strict(repaired_text)
+        if repaired_advice is not None:
+            if meta_out is not None:
+                meta_out["repaired"] = True
+            return repaired_advice
+
+    if meta_out is not None:
+        meta_out["repaired"] = False
+    return None
 
 
 def _serialize_alpha_advice(data: dict[str, Any]) -> str:
@@ -569,7 +886,9 @@ async def _set_tab_owner(page: Any, owner: str, *, add_init: bool = True) -> Non
     await page.evaluate("owner => { window.name = owner; }", owner)
 
 
-async def _wait_page_ready(page: Any, gw: Any, timeout_s: float = 15.0) -> None:
+async def _wait_page_ready(
+    page: Any, gw: Any, timeout_s: float = 15.0, *, expected_base: str = ""
+) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         gw._raise_if_issue(await gw._page_state_issue(page))
@@ -577,19 +896,185 @@ async def _wait_page_ready(page: Any, gw: Any, timeout_s: float = 15.0) -> None:
         if box is not None:
             return
         await asyncio.sleep(0.4)
-
-
-_LOCAL_CDP_URL_RE = re.compile(r"^http://(?:127\.0\.0\.1|localhost):92\d\d/?$", re.IGNORECASE)
-
-
-def _validate_local_cdp_url(cdp_url: str) -> int:
-    """Allow only local 92xx Edge CDP URLs and return the parsed port."""
-    cleaned = str(cdp_url or "").strip()
-    if not _LOCAL_CDP_URL_RE.fullmatch(cleaned):
-        raise ValueError(
-            f"Alpha requires local Edge CDP (http://127.0.0.1:92xx or http://localhost:92xx), got {cdp_url!r}"
+    gw._raise_if_issue(await gw._page_state_issue(page))
+    if expected_base and gw._app_base_url(getattr(page, "url", "") or "") != expected_base:
+        raise gw._AccountRiskError(
+            f"Alpha account route mismatch while waiting for page ready: expected {expected_base}"
         )
-    return browser_tools._cdp_port(cleaned)
+
+
+_LOCAL_CDP_URL_RE = re.compile(r"^http://(?:127\.0\.0\.1|localhost):(\d{1,5})/?$", re.IGNORECASE)
+
+
+def _validate_local_cdp_url(cdp_url: str, *, required_port: int = _ALPHA_CDP_PORT) -> int:
+    """Strictly validate local loopback Edge CDP URL and enforce required port (9223, never 9222)."""
+    cleaned = str(cdp_url or "").strip()
+    m = _LOCAL_CDP_URL_RE.fullmatch(cleaned)
+    if not m:
+        raise ValueError(
+            f"Alpha supervisor strictly requires local Edge CDP http://127.0.0.1:{required_port} "
+            f"or http://localhost:{required_port} (never fallback to 9222), got {cdp_url!r}"
+        )
+    port = browser_tools._cdp_port(cleaned)
+    if port != required_port:
+        raise ValueError(
+            f"Alpha supervisor strictly requires Edge CDP port {required_port} (never fallback to 9222), "
+            f"got port {port} ({cdp_url!r})"
+        )
+    return port
+
+
+def _resolve_alpha_state_dir(cfg: dict[str, Any] | None = None) -> Path:
+    if isinstance(cfg, dict) and cfg.get("reportDir"):
+        return Path(str(cfg["reportDir"]))
+    return config_dir() / "alpha-watchdog"
+
+
+def _backoff_state_path(state_dir: Path) -> Path:
+    return state_dir / "alpha_supervisor_backoff.json"
+
+
+def _load_alpha_backoff(state_dir: Path) -> dict[str, Any]:
+    path = _backoff_state_path(state_dir)
+    if not path.is_file():
+        return {"consecutive_failures": 0, "next_allowed_at": 0.0, "last_error": ""}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return loaded
+    except (OSError, ValueError):
+        pass
+    return {"consecutive_failures": 0, "next_allowed_at": 0.0, "last_error": ""}
+
+
+def _record_alpha_backoff(
+    state_dir: Path,
+    *,
+    reason: str,
+    raw_reply_path: str = "",
+    base_sec: int = 60,
+    max_sec: int = 1800,
+) -> dict[str, Any]:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    prev = _load_alpha_backoff(state_dir)
+    failures = int(prev.get("consecutive_failures") or 0) + 1
+    delay = min(max_sec, base_sec * (2 ** (failures - 1)))
+    now_ts = time.time()
+    next_ts = now_ts + delay
+    state = {
+        "consecutive_failures": failures,
+        "backoff_seconds": delay,
+        "next_allowed_at": next_ts,
+        "next_allowed_iso": datetime.fromtimestamp(next_ts).isoformat(timespec="seconds"),
+        "last_error": str(reason or "unknown")[:200],
+        "raw_reply_path": str(raw_reply_path or ""),
+        "updated_at": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
+    }
+    _atomic_write_text(_backoff_state_path(state_dir), json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    return state
+
+
+def _clear_alpha_backoff(state_dir: Path) -> None:
+    path = _backoff_state_path(state_dir)
+    if not path.exists():
+        return
+    prev = _load_alpha_backoff(state_dir)
+    if int(prev.get("consecutive_failures") or 0) == 0 and float(prev.get("next_allowed_at") or 0.0) == 0.0:
+        return
+    state = {
+        "consecutive_failures": 0,
+        "backoff_seconds": 0,
+        "next_allowed_at": 0.0,
+        "next_allowed_iso": "",
+        "last_error": "",
+        "raw_reply_path": "",
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    _atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+
+
+def _record_alpha_critical_alert(state_dir: Path, *, kind: str, detail: str) -> None:
+    clean_detail = re.sub(r"\s+", " ", str(detail or "").strip())[:240]
+    logging.getLogger(__name__).critical("Alpha supervisor critical alert [%s]: %s", kind, clean_detail)
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        events = state_dir / "alpha_task_events.log"
+        with events.open("a", encoding="utf-8") as f:
+            print(datetime.now().isoformat(timespec="seconds"), f"[CRITICAL] {kind}: {clean_detail}", file=f)
+        alerts_file = state_dir / "alpha_supervisor_alerts.jsonl"
+        rec = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "severity": "critical",
+            "kind": kind,
+            "cdp_port": _ALPHA_CDP_PORT,
+            "detail": clean_detail,
+        }
+        with alerts_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _resolve_busy_wait_sec(cfg: dict[str, Any], timeout: int) -> float:
+    raw = cfg.get("busyWaitTimeoutSec", cfg.get("busyWaitSec", 45.0))
+    try:
+        val = float(raw) if raw is not None else 45.0
+    except (TypeError, ValueError):
+        val = 45.0
+    return max(2.0, min(120.0, float(max(10, timeout)), val))
+
+
+async def _call_wait_idle_before_send(gw: Any, page: Any, timeout_s: float) -> bool:
+    fn = gw._wait_idle_before_send
+    try:
+        sig = inspect.signature(fn)
+        accepts_kw = "timeout_s" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_kw = False
+    if accepts_kw:
+        return bool(await fn(page, timeout_s=timeout_s))
+    return bool(await fn(page))
+
+
+async def _extract_page_account_hint(page: Any) -> str:
+    if not hasattr(page, "evaluate"):
+        return ""
+    try:
+        val = await page.evaluate(
+            """() => {
+                const nodes = document.querySelectorAll(
+                    'a[aria-label*="@"], button[aria-label*="@"], [data-email]'
+                );
+                for (const el of nodes) {
+                    const email = (el.getAttribute('data-email') || el.getAttribute('aria-label') || '').trim();
+                    if (email.includes('@')) return email;
+                }
+                return '';
+            }"""
+        )
+        return str(val or "").strip() if isinstance(val, str) else ""
+    except Exception:
+        return ""
+
+
+async def _verify_alpha_session(
+    page: Any, gw: Any, expected_base: str, cfg: dict[str, Any]
+) -> None:
+    gw._raise_if_issue(await gw._page_state_issue(page))
+    actual_base = gw._app_base_url(getattr(page, "url", "") or "")
+    if actual_base != expected_base:
+        raise gw._AccountRiskError(
+            f"Alpha account route mismatch: expected {expected_base}, got {actual_base or getattr(page, 'url', '')}"
+        )
+    expected_acct = str(cfg.get("expectedAccount") or cfg.get("alphaAccount") or "").strip().lower()
+    if expected_acct:
+        hint = (await _extract_page_account_hint(page)).lower()
+        if not hint or expected_acct not in hint:
+            raise gw._AccountRiskError(
+                "Alpha Google account mismatch or missing identity; halted cleanly without bypass"
+            )
 
 
 async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg: dict) -> str:
@@ -600,6 +1085,9 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
     if not re.fullmatch(r"https://gemini\.google\.com/u/\d+/app", base):
         raise ValueError("Alpha account route missing")
 
+    state_dir = _resolve_alpha_state_dir(cfg)
+    raw_dir = state_dir / "raw_replies"
+    busy_wait_s = _resolve_busy_wait_sec(cfg, timeout)
     persistent = bool(cfg.get("persistentTaskChat", False))
     chat_id = str(cfg.get("alphaChatId") or "").strip()
     if chat_id:
@@ -608,115 +1096,187 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
     files = [str(p) for p in (cfg.get("files") or []) if isinstance(p, str) and p.strip()]
     owner = gw._DRIVER_BUSY_TAB_NAME + ":" + str(int((time.time() + timeout + 120) * 1000))
 
-    async with gw.async_playwright() as pw:
-        browser = await browser_tools._connect_cdp(pw, cdp_url, launch)
-        page = None
-        created_page = False
-        orig_name: str | None = None
-        try:
-            main = (
-                next((p for p in browser_tools._all_pages(browser) if gw._extract_chat_id(p.url) == chat_id), None)
-                if chat_id
-                else None
-            )
-            if main and gw._app_base_url(main.url) != base:
-                raise RuntimeError("Alpha main chat account changed")
+    cdp_lock = browser_tools.cdp_lock_for(cdp_url)
+    try:
+        await asyncio.wait_for(cdp_lock.acquire(), timeout=busy_wait_s)
+    except asyncio.TimeoutError as exc:
+        _record_alpha_critical_alert(
+            state_dir,
+            kind="cdp_9223_busy_timeout",
+            detail=f"CDP {cdp_port} lock held longer than {busy_wait_s:.0f}s; skipped without preemption",
+        )
+        raise RuntimeError(
+            f"Alpha Edge CDP {cdp_port} is busy with another active job; waited {busy_wait_s:.0f}s without preemption"
+        ) from exc
 
-            use_new_chat = True
-            if persistent and chat_id:
-                if main is not None:
-                    page = main
-                    orig_name = str(await page.evaluate("() => String(window.name || '')"))
-                    busy_fn = getattr(gw, "_is_driver_busy_page", None)
-                    if callable(busy_fn) and await busy_fn(page):
-                        raise RuntimeError("Alpha persistent chat is currently owned by another active run")
-                    await _set_tab_owner(page, owner, add_init=False)
+    try:
+        async with gw.async_playwright() as pw:
+            try:
+                browser = await browser_tools._connect_cdp(pw, cdp_url, launch)
+            except Exception as exc:
+                _record_alpha_critical_alert(
+                    state_dir,
+                    kind="cdp_9223_unreachable",
+                    detail=f"Isolated Edge CDP {cdp_port} ({cdp_url}) unreachable; fallback to 9222 forbidden: {exc}",
+                )
+                raise RuntimeError(
+                    f"Isolated Alpha Edge CDP {cdp_port} ({cdp_url}) unreachable (fallback to 9222 forbidden): {exc}"
+                ) from exc
+
+            page = None
+            created_page = False
+            orig_name: str | None = None
+            try:
+                main = (
+                    next((p for p in browser_tools._all_pages(browser) if gw._extract_chat_id(p.url) == chat_id), None)
+                    if chat_id
+                    else None
+                )
+                if main and gw._app_base_url(main.url) != base:
+                    raise gw._AccountRiskError("Alpha main chat account changed")
+
+                use_new_chat = True
+                if persistent and chat_id:
+                    if main is not None:
+                        page = main
+                        orig_name = str(await page.evaluate("() => String(window.name || '')"))
+                        busy_fn = getattr(gw, "_is_driver_busy_page", None)
+                        if callable(busy_fn) and await busy_fn(page):
+                            raise RuntimeError("Alpha persistent chat is currently owned by another active run")
+                        await _set_tab_owner(page, owner, add_init=False)
+                    else:
+                        ctx = browser.contexts[0] if getattr(browser, "contexts", None) else await browser.new_context()
+                        page = await ctx.new_page()
+                        created_page = True
+                        await _set_tab_owner(page, owner, add_init=True)
+                        await gw._safe_goto(page, f"{base}/{chat_id}", timeout_ms=30000)
+                        await _set_tab_owner(page, owner, add_init=False)
+                    await _wait_page_ready(page, gw, timeout_s=15.0, expected_base=base)
+                    await _verify_alpha_session(page, gw, base, cfg)
+
+                    cur_cid = gw._extract_chat_id(page.url)
+                    is_task_chat = cur_cid == chat_id and await gw._is_existing_task_chat(page, wait_s=3.0)
+                    if is_task_chat:
+                        if not await _call_wait_idle_before_send(gw, page, busy_wait_s):
+                            raise RuntimeError(
+                                f"Alpha persistent chat is still generating after bounded wait ({busy_wait_s:.0f}s); aborted without preemption"
+                            )
+                        use_new_chat = False
+                        print(f"Edge CDP {cdp_port}, persistent Task chat {chat_id}, mcp={enable_mcp}", flush=True)
+                    else:
+                        # Old chat ID missing or not a Task thread -> recreate cleanly in Task mode.
+                        if gw._extract_chat_id(page.url):
+                            await gw._safe_goto(page, base, timeout_ms=30000)
+                        await _set_tab_owner(page, owner, add_init=False)
+                        await _verify_alpha_session(page, gw, base, cfg)
+                        await gw._require_task_mode(page, select=True)
+                        use_new_chat = True
+                        print(f"Edge CDP {cdp_port}, persistent chat {chat_id} unavailable; recreated Task chat", flush=True)
                 else:
-                    ctx = browser.contexts[0] if getattr(browser, "contexts", None) else await browser.new_context()
-                    page = await ctx.new_page()
+                    page = await (main.context if main else browser.contexts[0]).new_page()
                     created_page = True
                     await _set_tab_owner(page, owner, add_init=True)
-                    await gw._safe_goto(page, f"{base}/{chat_id}", timeout_ms=30000)
+                    await gw._safe_goto(page, base, timeout_ms=30000)
                     await _set_tab_owner(page, owner, add_init=False)
-                await _wait_page_ready(page, gw, timeout_s=15.0)
-                if gw._app_base_url(page.url) != base:
-                    raise RuntimeError("Alpha main chat account changed")
-
-                cur_cid = gw._extract_chat_id(page.url)
-                is_task_chat = cur_cid == chat_id and await gw._is_existing_task_chat(page, wait_s=3.0)
-                if is_task_chat:
-                    if not await gw._wait_idle_before_send(page):
-                        raise RuntimeError("Alpha persistent chat is still generating")
-                    use_new_chat = False
-                    print(f"Edge CDP {cdp_port}, persistent Task chat {chat_id}, mcp={enable_mcp}", flush=True)
-                else:
-                    # Old chat ID missing or not a Task thread -> recreate cleanly in Task mode.
-                    if gw._extract_chat_id(page.url):
-                        await gw._safe_goto(page, base, timeout_ms=30000)
-                    await _set_tab_owner(page, owner, add_init=False)
+                    await _verify_alpha_session(page, gw, base, cfg)
                     await gw._require_task_mode(page, select=True)
-                    use_new_chat = True
-                    print(f"Edge CDP {cdp_port}, persistent chat {chat_id} unavailable; recreated Task chat", flush=True)
-            else:
-                page = await (main.context if main else browser.contexts[0]).new_page()
-                created_page = True
-                await _set_tab_owner(page, owner, add_init=True)
-                await gw._safe_goto(page, base, timeout_ms=30000)
-                await _set_tab_owner(page, owner, add_init=False)
-                await gw._require_task_mode(page, select=True)
-                if gw._app_base_url(page.url) != base or gw._extract_chat_id(page.url):
-                    raise RuntimeError("Unexpected account or chat before Alpha task")
-                print(f"Edge CDP {cdp_port}, route {base}, main matched: {bool(main)}", flush=True)
+                    if gw._app_base_url(page.url) != base or gw._extract_chat_id(page.url):
+                        raise RuntimeError("Unexpected account or chat before Alpha task")
+                    print(f"Edge CDP {cdp_port}, route {base}, main matched: {bool(main)}", flush=True)
 
-            prev_count, prev_text = await gw._send_prompt_on_page(
-                page, prompt, files, enable_mcp=enable_mcp, new_chat=use_new_chat, task_mode=True
-            )
-            cur_cid_after_send = gw._extract_chat_id(page.url) or chat_id
-            if cur_cid_after_send:
-                gw.bind_chat_cdp_url(cur_cid_after_send, cdp_url, url=page.url)
-            print("Task selected and verified before send", flush=True)
+                prev_count, prev_text = await gw._send_prompt_on_page(
+                    page, prompt, files, enable_mcp=enable_mcp, new_chat=use_new_chat, task_mode=True
+                )
+                cur_cid_after_send = gw._extract_chat_id(page.url) or chat_id
+                if cur_cid_after_send:
+                    gw.bind_chat_cdp_url(cur_cid_after_send, cdp_url, url=page.url)
+                print("Task selected and verified before send", flush=True)
 
-            last: str | None = None
-            invalid_ticks = 0
-            for _ in range(timeout):
-                await asyncio.sleep(1)
-                if gw._app_base_url(page.url) != base or not await page.evaluate("owner => window.name === owner", owner):
-                    raise RuntimeError("Alpha tab ownership lost")
-                gw._raise_if_issue(await gw._page_state_issue(page))
-                if await gw._is_generating(page):
-                    last = None
-                    invalid_ticks = 0
-                    continue
-                cnt, raw = await gw._extract_last_response(page)
-                if not raw or (cnt <= prev_count and raw == prev_text):
-                    last = None
-                    invalid_ticks = 0
-                    continue
-                if raw != last:
-                    last = raw
-                    invalid_ticks = 0
-                    continue
-                advice = _parse_alpha_advice(raw)
-                if advice is not None:
-                    return _serialize_alpha_advice(advice)
-                invalid_ticks += 1
-                if invalid_ticks >= 2 and not await gw._is_empty_response_still_thinking(page):
-                    raise RuntimeError("invalid alpha advice")
-            raise RuntimeError("Task mode confirmed but no complete Alpha advice returned")
-        finally:
-            if page is not None and not page.is_closed():
-                try:
-                    is_owned = await page.evaluate("owner => window.name === owner", owner)
-                except Exception:
-                    is_owned = False
-                if created_page and is_owned:
-                    await page.close()
-                elif not created_page and orig_name is not None and is_owned:
+                last: str | None = None
+                invalid_ticks = 0
+                for _ in range(timeout):
+                    await asyncio.sleep(1)
+                    if not await page.evaluate("owner => window.name === owner", owner):
+                        raise RuntimeError("Alpha tab ownership lost")
+                    await _verify_alpha_session(page, gw, base, cfg)
+                    if await gw._is_generating(page):
+                        last = None
+                        invalid_ticks = 0
+                        continue
+                    cnt, raw = await gw._extract_last_response(page)
+                    if not raw or (cnt <= prev_count and raw == prev_text):
+                        last = None
+                        invalid_ticks = 0
+                        continue
+                    if raw != last:
+                        last = raw
+                        invalid_ticks = 0
+                        continue
+                    advice = _parse_alpha_advice(raw, allow_repair=False)
+                    if advice is not None:
+                        _clear_alpha_backoff(state_dir)
+                        return _serialize_alpha_advice(advice)
+                    invalid_ticks += 1
+                    if invalid_ticks >= 2 and not await gw._is_empty_response_still_thinking(page):
+                        repair_meta: dict[str, Any] = {}
+                        repaired_advice = _parse_alpha_advice(
+                            raw, allow_repair=True, raw_dump_dir=raw_dir, meta_out=repair_meta
+                        )
+                        if repaired_advice is not None:
+                            _clear_alpha_backoff(state_dir)
+                            return _serialize_alpha_advice(repaired_advice)
+                        _record_alpha_backoff(
+                            state_dir,
+                            reason="invalid alpha advice",
+                            raw_reply_path=str(repair_meta.get("raw_path") or ""),
+                        )
+                        raise RuntimeError("invalid alpha advice")
+
+                if last:
+                    repair_meta = {}
+                    repaired_advice = _parse_alpha_advice(
+                        last, allow_repair=True, raw_dump_dir=raw_dir, meta_out=repair_meta
+                    )
+                    if repaired_advice is not None:
+                        _clear_alpha_backoff(state_dir)
+                        return _serialize_alpha_advice(repaired_advice)
+                    _record_alpha_backoff(
+                        state_dir,
+                        reason="timeout with invalid alpha advice",
+                        raw_reply_path=str(repair_meta.get("raw_path") or ""),
+                    )
+                else:
+                    _record_alpha_backoff(state_dir, reason="timeout with no alpha advice")
+                raise RuntimeError("Task mode confirmed but no complete Alpha advice returned")
+            except gw._AccountRiskError as exc:
+                _record_alpha_critical_alert(state_dir, kind="alpha_session_risk", detail=str(exc))
+                _record_alpha_backoff(state_dir, reason=f"account_risk:{str(exc)[:120]}")
+                raise
+            finally:
+                if page is not None and not page.is_closed():
                     try:
-                        await page.evaluate("n => { window.name = n; }", orig_name)
+                        is_owned = await page.evaluate("owner => window.name === owner", owner)
                     except Exception:
-                        pass
-            await browser.close()
+                        is_owned = False
+                    if created_page and is_owned:
+                        await page.close()
+                    elif not created_page and orig_name is not None and is_owned:
+                        try:
+                            await page.evaluate("n => { window.name = n; }", orig_name)
+                        except Exception:
+                            pass
+                await browser.close()
+    finally:
+        cdp_lock.release()
+
+
+def _is_alpha_supervisor_job(name: str, cfg: dict[str, Any]) -> bool:
+    if name == "alpha-24h-watchdog":
+        return True
+    raw_cdp = str(cfg.get("cdpUrl") or "").strip()
+    if raw_cdp and browser_tools._cdp_port(raw_cdp) == _ALPHA_CDP_PORT:
+        return True
+    return bool(cfg.get("alphaBase"))
 
 
 async def run_wake_job(name: str) -> Path:
@@ -731,15 +1291,13 @@ async def run_wake_job(name: str) -> Path:
         if ctx_out:
             prompt = f"{prompt}\n\n[本地采集上下文]\n```\n{ctx_out}\n```"
 
-    task_item: dict[str, Any] = {"Role": f"Wake-{name}", "Prompt": prompt}
-    files = cfg.get("files")
-    if isinstance(files, list) and files:
-        task_item["Files"] = files
-
-    cdp_url = str(cfg.get("cdpUrl") or browser_tools.DEFAULT_CDP_URL).strip()
+    is_alpha = _is_alpha_supervisor_job(name, cfg)
+    raw_cdp = str(cfg.get("cdpUrl") or "").strip()
+    cdp_url = (raw_cdp or _ALPHA_CDP_URL) if is_alpha else (raw_cdp or browser_tools.DEFAULT_CDP_URL)
     launch_edge = bool(cfg.get("launchEdge", True))
-    if name == "alpha-24h-watchdog":
-        report_dir = Path(cfg["reportDir"])
+
+    if name == "alpha-24h-watchdog" or (is_alpha and bool(cfg.get("alphaBase"))):
+        report_dir = Path(str(cfg.get("reportDir") or _resolve_alpha_state_dir(cfg)))
         if (report_dir.parent / "notebook_alpha_bridge" / "pause").exists():
             return report_dir
         report_dir.mkdir(parents=True, exist_ok=True)
@@ -747,34 +1305,71 @@ async def run_wake_job(name: str) -> Path:
         def note(message: str) -> None:
             with events.open("a", encoding="utf-8") as f:
                 print(datetime.now().isoformat(timespec="seconds"), message, file=f)
+
+        try:
+            cdp_port = _validate_local_cdp_url(cdp_url)
+        except ValueError as exc:
+            _record_alpha_critical_alert(report_dir, kind="invalid_alpha_cdp_port", detail=str(exc))
+            raise
+
         with _try_job_lock(name) as acquired:
             if not acquired:
                 note("skipped: active wake run already holds lock")
                 return report_dir
+            if not cfg.get("ignoreBackoff", False):
+                backoff = _load_alpha_backoff(report_dir)
+                next_allowed = float(backoff.get("next_allowed_at") or 0.0)
+                if next_allowed > time.time():
+                    note(
+                        f"skipped: backoff active until {backoff.get('next_allowed_iso') or int(next_allowed)} "
+                        f"({backoff.get('last_error') or 'previous failure'})"
+                    )
+                    return report_dir
+
+            alpha_prompt = _build_alpha_prompt(prompt, cfg)
             enable_mcp = bool(cfg.get("enableMcp", False))
             timeout_sec = _resolve_timeout_sec(cfg, 240, enable_mcp=enable_mcp)
-            cdp_port = browser_tools._cdp_port(cdp_url)
             note(
                 f"start CDP {cdp_port} {cfg['alphaBase']} persistent={bool(cfg.get('persistentTaskChat', False))} "
                 f"mcp={enable_mcp} timeout={timeout_sec}s"
             )
             try:
-                reply = await _alpha_task(prompt, cdp_url, launch_edge, timeout_sec, cfg)
+                reply = await _alpha_task(alpha_prompt, cdp_url, launch_edge, timeout_sec, cfg)
             except Exception as exc:
                 note(f"failed {type(exc).__name__} {str(exc).splitlines()[0][:120]}")
                 raise
             note("Task verified, received " + reply)
-            advice = _parse_alpha_advice(reply)
-            if advice is not None:
-                persisted = _persist_alpha_bug_reports(advice, report_dir)
-                if persisted > 0:
-                    note(f"persisted {persisted} bug_report(s)")
-                persisted_learnings = _persist_alpha_distilled_learnings(advice, report_dir)
-                if persisted_learnings > 0:
-                    note(f"persisted {persisted_learnings} distilled_learning(s)")
+            raw_dir = report_dir / "raw_replies"
+            parse_meta: dict[str, Any] = {}
+            advice = _parse_alpha_advice(
+                reply, allow_repair=True, raw_dump_dir=raw_dir, meta_out=parse_meta
+            )
+            if advice is None:
+                _record_alpha_backoff(
+                    report_dir,
+                    reason="unparseable alpha reply",
+                    raw_reply_path=str(parse_meta.get("raw_path") or ""),
+                )
+                note("failed invalid alpha advice after raw dump + 1 structural repair")
+                raise RuntimeError("invalid alpha advice")
+            _clear_alpha_backoff(report_dir)
+            persisted = _persist_alpha_bug_reports(advice, report_dir)
+            if persisted > 0:
+                note(f"persisted {persisted} bug_report(s)")
+            persisted_learnings = _persist_alpha_distilled_learnings(advice, report_dir)
+            if persisted_learnings > 0:
+                note(f"persisted {persisted_learnings} distilled_learning(s)")
             path = report_dir / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.md"
             path.write_text("# Gemini Task verified\n\n" + reply + "\n", encoding="utf-8")
             return path
+
+    if is_alpha:
+        _validate_local_cdp_url(cdp_url)
+
+    task_item: dict[str, Any] = {"Role": f"Wake-{name}", "Prompt": prompt}
+    files = cfg.get("files")
+    if isinstance(files, list) and files:
+        task_item["Files"] = files
 
     enable_mcp = bool(cfg.get("enableMcp", True))
     timeout_sec = _resolve_timeout_sec(cfg, 180, enable_mcp=enable_mcp)
@@ -786,7 +1381,9 @@ async def run_wake_job(name: str) -> Path:
         "CleanupExtraTabs": False,
         "EnableMcp": enable_mcp,
     }
-    if "taskMode" in cfg or "TaskMode" in cfg:
+    if is_alpha:
+        parallel_args["TaskMode"] = True
+    elif "taskMode" in cfg or "TaskMode" in cfg:
         parallel_args["TaskMode"] = bool(cfg.get("taskMode", cfg.get("TaskMode")))
     blocks = await gemini_web_tools._handle_run_parallel(parallel_args, cdp_url, launch_edge)
     reply_text = "\n".join(str(b.get("text", "")) for b in blocks if b.get("type") == "text")

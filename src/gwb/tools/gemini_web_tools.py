@@ -176,13 +176,106 @@ _CONFIRM_RENAME_SELECTORS = (
 )
 
 
+_LOGIN_EXPIRED_MARKERS = (
+    "session expired",
+    "sign in to continue",
+    "please sign in",
+    "登录已过期",
+    "请先登录",
+    "请重新登录",
+)
+_SECURITY_CHALLENGE_MARKERS = (
+    "verify it's you",
+    "verify your identity",
+    "2-step verification",
+    "two-step verification",
+    "两步验证",
+    "验证您的身份",
+)
+ALPHA_CDP_PORT = 9223
+_ALPHA_LOCAL_CDP_RE = re.compile(r"^http://(?:127\.0\.0\.1|localhost):9223/?$", re.IGNORECASE)
+
+
+def _cdp_port_safe(cdp_url: str) -> int:
+    return browser_tools._cdp_port(cdp_url)
+
+
+def _is_alpha_cdp_url(cdp_url: str) -> bool:
+    return _cdp_port_safe(cdp_url) == ALPHA_CDP_PORT
+
+
+def _validate_alpha_cdp_url(cdp_url: str) -> int:
+    cleaned = str(cdp_url or "").strip()
+    if not _ALPHA_LOCAL_CDP_RE.fullmatch(cleaned):
+        raise ToolError(
+            f"Alpha supervisor strictly requires local Edge CDP port 9223 (never fallback to 9222), got {cdp_url!r}"
+        )
+    return ALPHA_CDP_PORT
+
+
+def _resolve_agent_cdp_url(raw_cdp_url: str, *, chat_id: str | None = None) -> str:
+    cleaned = str(raw_cdp_url or "").strip()
+    bound = resolve_chat_cdp_url(chat_id) if chat_id else None
+    if bound and _is_alpha_cdp_url(bound):
+        if not cleaned:
+            return bound
+        if not _is_alpha_cdp_url(cleaned):
+            raise ToolError(
+                f"Alpha chat {chat_id} is strictly isolated to port 9223; port {_cdp_port_safe(cleaned)} is forbidden"
+            )
+    if not cleaned:
+        return browser_tools.DEFAULT_CDP_URL
+    if _is_alpha_cdp_url(cleaned):
+        _validate_alpha_cdp_url(cleaned)
+    return cleaned
+
+
+def _resolve_alpha_task_mode(
+    cdp_url: str, *, new_chat: bool, task_mode: bool | None
+) -> bool | None:
+    if _is_alpha_cdp_url(cdp_url):
+        if task_mode is False:
+            raise ToolError(
+                "Alpha 9223 sessions strictly require Task mode; downgrade to regular chat is forbidden"
+            )
+        if new_chat:
+            return True
+    return task_mode
+
+
+async def _connect_cdp_strict(playwright: Any, cdp_url: str, launch_edge: bool):
+    is_alpha = _is_alpha_cdp_url(cdp_url)
+    if is_alpha:
+        _validate_alpha_cdp_url(cdp_url)
+    try:
+        return await browser_tools._connect_cdp(playwright, cdp_url, launch_edge)
+    except Exception as exc:
+        if is_alpha:
+            logging.getLogger(__name__).critical(
+                "Alpha Edge CDP 9223 connection failed (%s); fallback to 9222 forbidden: %s",
+                cdp_url,
+                exc,
+            )
+            raise ToolError(
+                f"Isolated Alpha Edge CDP 9223 ({cdp_url}) unreachable (fallback to 9222 forbidden): {exc}"
+            ) from exc
+        raise
+
+
 def _detect_login_or_risk(url: str, title: str, body_text: str) -> str | None:
-    if "accounts.google.com" in (url or "").lower():
+    low_url = (url or "").lower()
+    if "accounts.google.com" in low_url or "/servicelogin" in low_url:
         return "not_logged_in"
     captcha = browser_tools._detect_captcha_text(title, url, body_text)
     if captcha:
         return f"captcha:{captcha}"
     hay = f"{title}\n{url}\n{body_text[:2000]}".lower()
+    for marker in _SECURITY_CHALLENGE_MARKERS:
+        if marker in hay:
+            return f"captcha:{marker}"
+    for marker in _LOGIN_EXPIRED_MARKERS:
+        if marker in hay:
+            return "not_logged_in"
     for marker in _RISK_MARKERS:
         if marker in hay:
             return f"risk:{marker}"
@@ -709,6 +802,9 @@ async def _send_prompt_on_page(
             await page.keyboard.press("Control+A")
             await page.keyboard.press("Backspace")
             await asyncio.sleep(0.15)
+    if require_task:
+        # pre_input check: verify Task mode is still active immediately before inserting prompt text.
+        await _require_task_mode(page, select=False)
     await page.keyboard.insert_text(prompt)
     await asyncio.sleep(0.3)
 
@@ -727,6 +823,7 @@ async def _send_prompt_on_page(
                 break
         await asyncio.sleep(0.25)
     if require_task:
+        # pre_send check: verify Task mode is still active immediately before clicking Send.
         await _require_task_mode(page, select=False)
     if send_btn is not None:
         await send_btn.click(timeout=10000)
@@ -802,7 +899,9 @@ async def _rank_gemini_pages(browser: Any) -> list[Page]:
     return [item[2] for item in scored]
 
 
-async def _get_or_create_primary_page(browser: Any, chat_id: str | None = None) -> Page:
+async def _get_or_create_primary_page(
+    browser: Any, chat_id: str | None = None, *, cdp_port: int | None = None
+) -> Page:
     pages = [pg for pg in browser_tools._all_pages(browser) if not _is_page_closed(pg)]
     gemini_pages = await _rank_gemini_pages(browser)
     has_driver_busy = False
@@ -820,7 +919,8 @@ async def _get_or_create_primary_page(browser: Any, chat_id: str | None = None) 
         if pg not in gemini_pages and _is_reusable_blank_url(getattr(pg, "url", "")) and not await _is_driver_busy_page(pg):
             return pg
     if has_driver_busy:
-        raise ToolError("9222 Edge 唯一工作标签页正被外部脚本占用（driver_busy），已礼让跳过。")
+        port_label = cdp_port if cdp_port is not None else 9222
+        raise ToolError(f"{port_label} Edge 唯一工作标签页正被外部脚本占用（driver_busy），已礼让跳过。")
     contexts = getattr(browser, "contexts", None)
     if contexts:
         return await contexts[0].new_page()
@@ -1234,7 +1334,7 @@ async def _wait_last_response_text(
 async def _handle_inspect(cdp_url: str, launch_edge: bool) -> list[dict]:
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
-            browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
+            browser = await _connect_cdp_strict(p, cdp_url, launch_edge)
             try:
                 pages = browser_tools._all_pages(browser)
                 gemini_pages = [pg for pg in pages if "gemini.google.com" in (pg.url or "").lower()]
@@ -1327,9 +1427,13 @@ async def send_and_collect_on_chat(
     """Single-tab send+collect under per-port CDP lock, with one reload self-heal on hang."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise ToolError("prompt is required")
+    cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
+    effective_task_mode = _resolve_alpha_task_mode(
+        cdp_url, new_chat=not chat_id, task_mode=task_mode
+    )
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
-            browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
+            browser = await _connect_cdp_strict(p, cdp_url, launch_edge)
             try:
                 if not chat_id:
                     page = await _get_or_create_gwb_worker_page(browser)
@@ -1360,7 +1464,7 @@ async def send_and_collect_on_chat(
                     timeout_s,
                     enable_mcp=enable_mcp,
                     new_chat=not chat_id,
-                    task_mode=task_mode,
+                    task_mode=effective_task_mode,
                 )
 
                 final_cid = await _wait_chat_id(page, timeout_s=3.5) or chat_id or ""
@@ -1455,9 +1559,10 @@ async def enqueue_and_flush_main_chat(
     """Queue a message to MainChatMailbox, wait for main chat idle, coalesce pending items, and append."""
     if not chat_id or not body.strip():
         raise ToolError("chat_id and non-empty body are required")
+    cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
-            browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
+            browser = await _connect_cdp_strict(p, cdp_url, launch_edge)
             try:
                 page = await _get_or_create_primary_page(browser, chat_id=chat_id)
                 if close_extra_tabs:
@@ -1584,7 +1689,11 @@ async def _handle_run_parallel(args: dict, cdp_url: str, launch_edge: bool) -> l
     if len(tasks) == 1:
         task0 = tasks[0]
         use_mcp = default_use_mcp if task0.get("UseMcp") is None else bool(task0["UseMcp"])
-        use_task_mode = default_task_mode if task0.get("TaskMode") is None else bool(task0["TaskMode"])
+        use_task_mode = _resolve_alpha_task_mode(
+            cdp_url,
+            new_chat=True,
+            task_mode=default_task_mode if task0.get("TaskMode") is None else bool(task0["TaskMode"]),
+        )
         res = await send_and_collect_on_chat(
             task0["Prompt"],
             chat_id=None,
@@ -1608,9 +1717,13 @@ async def _handle_run_parallel(args: dict, cdp_url: str, launch_edge: bool) -> l
         )
         return [text(f"### [{task0['Role']}] ({meta})\n{res.get('reply') or ''}")]
 
+    for task in tasks:
+        raw_tm = default_task_mode if task.get("TaskMode") is None else bool(task["TaskMode"])
+        _resolve_alpha_task_mode(cdp_url, new_chat=True, task_mode=raw_tm)
+
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
-            browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
+            browser = await _connect_cdp_strict(p, cdp_url, launch_edge)
             created_pages: list[Page] = []
             primary: Page | None = None
             try:
@@ -1632,7 +1745,11 @@ async def _handle_run_parallel(args: dict, cdp_url: str, launch_edge: bool) -> l
                     await _safe_goto(page, GEMINI_APP_URL, timeout_ms=30000)
                     await asyncio.sleep(1.5)
                     use_mcp = default_use_mcp if task.get("UseMcp") is None else bool(task["UseMcp"])
-                    use_task_mode = default_task_mode if task.get("TaskMode") is None else bool(task["TaskMode"])
+                    use_task_mode = _resolve_alpha_task_mode(
+                        cdp_url,
+                        new_chat=True,
+                        task_mode=default_task_mode if task.get("TaskMode") is None else bool(task["TaskMode"]),
+                    )
                     prev_count, prev_text = await _send_prompt_on_page(
                         page,
                         task["Prompt"],
@@ -1713,6 +1830,10 @@ async def _handle_followup(args: dict, cdp_url: str, launch_edge: bool) -> list[
     cleanup_extra_tabs = opt_bool(args, "CleanupExtraTabs", False)
     enable_mcp = opt_bool(args, "EnableMcp", True)
     task_mode = opt_bool(args, "TaskMode", False) if args.get("TaskMode") is not None else None
+    cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
+    effective_task_mode = _resolve_alpha_task_mode(
+        cdp_url, new_chat=False, task_mode=task_mode
+    )
 
     files = args.get("Files")
     clean_files: list[str] = []
@@ -1726,7 +1847,7 @@ async def _handle_followup(args: dict, cdp_url: str, launch_edge: bool) -> list[
 
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
-            browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
+            browser = await _connect_cdp_strict(p, cdp_url, launch_edge)
             try:
                 if chat_id or target_url:
                     page = await _get_or_create_primary_page(browser, chat_id=chat_id)
@@ -1749,7 +1870,7 @@ async def _handle_followup(args: dict, cdp_url: str, launch_edge: bool) -> list[
                 if not await _wait_idle_before_send(page):
                     raise ToolError("Target Gemini chat is still generating after waiting 45s")
                 reply = await _send_and_wait_with_self_heal(
-                    page, prompt.strip(), clean_files, timeout_s, enable_mcp=enable_mcp, task_mode=task_mode
+                    page, prompt.strip(), clean_files, timeout_s, enable_mcp=enable_mcp, task_mode=effective_task_mode
                 )
                 cur_cid = _extract_chat_id(page.url) or chat_id or "unknown"
                 if cur_cid != "unknown":
@@ -1767,10 +1888,11 @@ async def _handle_switch(args: dict, cdp_url: str, launch_edge: bool) -> list[di
 
     if not new_chat and not chat_id and not target_url:
         raise ToolError("Action=switch requires ChatId, Url, or NewChat=true")
+    cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
 
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
-            browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
+            browser = await _connect_cdp_strict(p, cdp_url, launch_edge)
             try:
                 page = await _get_or_create_primary_page(browser, chat_id=chat_id)
                 closed = await _close_extra_tabs(browser, page) if close_extra else 0
@@ -1865,7 +1987,7 @@ async def _handle_cleanup(args: dict, cdp_url: str, launch_edge: bool) -> list[d
 
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
-            browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
+            browser = await _connect_cdp_strict(p, cdp_url, launch_edge)
             try:
                 primary = await _get_or_create_primary_page(browser)
                 closed_tabs = await _close_extra_tabs(browser, primary) if close_extra else 0
@@ -1919,9 +2041,10 @@ async def _handle_tag_main(args: dict, cdp_url: str, launch_edge: bool) -> list[
     chat_id = str(args.get("ChatId") or "").strip()
     if not chat_id:
         raise ToolError("ChatId is required for Action=tag_main")
+    cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
-            browser = await browser_tools._connect_cdp(p, cdp_url, launch_edge)
+            browser = await _connect_cdp_strict(p, cdp_url, launch_edge)
             try:
                 page = await _get_or_create_primary_page(browser, chat_id=chat_id)
                 if "gemini.google.com" not in (page.url or "").lower():
@@ -1948,7 +2071,8 @@ async def _handle_tag_main(args: dict, cdp_url: str, launch_edge: bool) -> list[
 async def _handle_gemini_web_agents(ctx: AppContext, args: dict) -> list[dict]:
     action = str(args.get("Action") or "").strip().lower()
     raw_cdp_url = str(args.get("CdpUrl") or "").strip()
-    cdp_url = raw_cdp_url or browser_tools.DEFAULT_CDP_URL
+    chat_id = str(args.get("ChatId") or "").strip() or None
+    cdp_url = _resolve_agent_cdp_url(raw_cdp_url, chat_id=chat_id)
     launch_edge = opt_bool(args, "LaunchEdge", False)
 
     if action == "inspect":
