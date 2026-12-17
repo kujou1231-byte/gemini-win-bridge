@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
@@ -831,6 +832,31 @@ def _persist_alpha_distilled_learnings(advice: dict[str, Any], report_dir: Path)
 
 
 _JOB_LOCKS_DIR = "wake-jobs"
+_CURRENT_JOB_LOCK_HELD: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_CURRENT_JOB_LOCK_HELD", default=False
+)
+_CURRENT_BACKOFF_BOX: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "_CURRENT_BACKOFF_BOX", default=None
+)
+_SESSION_RECOVERY_FAILURE_THRESHOLD = 2
+_DEGRADED_FAILURE_THRESHOLD = 3
+_ORIG_GW_SAFE_RELOAD = getattr(gemini_web_tools, "_safe_reload", None)
+_LAST_ALPHA_STAGE_TIMINGS: dict[str, Any] | None = None
+
+
+def _append_alpha_event(state_dir: Path | None, message: str, *, create_dir: bool = False) -> None:
+    if state_dir is None:
+        return
+    try:
+        if create_dir:
+            state_dir.mkdir(parents=True, exist_ok=True)
+        elif not state_dir.is_dir():
+            return
+        events = state_dir / "alpha_task_events.log"
+        with events.open("a", encoding="utf-8") as f:
+            print(datetime.now().isoformat(timespec="seconds"), message, file=f)
+    except OSError:
+        pass
 
 
 @contextmanager
@@ -842,6 +868,7 @@ def _try_job_lock(name: str):
     lock_path = lock_dir / f".{safe}.lock"
     fh = open(lock_path, "a+", encoding="utf-8")
     acquired = False
+    ctx_token: contextvars.Token[bool] | None = None
     try:
         if msvcrt is not None:
             fh.seek(0)
@@ -862,8 +889,14 @@ def _try_job_lock(name: str):
             fh.truncate()
             fh.write(f"{os.getpid()}\n")
             fh.flush()
+            ctx_token = _CURRENT_JOB_LOCK_HELD.set(True)
         yield acquired
     finally:
+        if ctx_token is not None:
+            try:
+                _CURRENT_JOB_LOCK_HELD.reset(ctx_token)
+            except ValueError:
+                pass
         if acquired:
             try:
                 if msvcrt is not None:
@@ -878,6 +911,147 @@ def _try_job_lock(name: str):
             fh.close()
         except OSError:
             pass
+
+
+def _parse_driver_busy_name(raw_name: str | None, gw: Any) -> tuple[bool, int | None]:
+    """Return (is_driver_busy_marker, expiry_epoch_ms_or_None)."""
+    val = str(raw_name or "")
+    busy_tag = str(getattr(gw, "_DRIVER_BUSY_TAB_NAME", "__gwb_driver_busy__"))
+    if val == busy_tag:
+        return True, None
+    prefix = busy_tag + ":"
+    if val.startswith(prefix):
+        raw_ts = val[len(prefix) :].strip()
+        try:
+            return True, int(raw_ts)
+        except ValueError:
+            return True, 0
+    return False, None
+
+
+async def _safe_is_generating(gw: Any, page: Any) -> bool:
+    fn = getattr(gw, "_is_generating", None)
+    if not callable(fn):
+        return False
+    try:
+        return bool(await fn(page))
+    except Exception:
+        return False
+
+
+async def _reclaim_or_check_driver_busy_lock(
+    page: Any,
+    gw: Any,
+    *,
+    job_lock_held: bool,
+    cdp_locked: bool,
+    state_dir: Path | None = None,
+    create_event_dir: bool = False,
+) -> str:
+    """Inspect window.name after acquiring cdp_lock; reclaim expired/orphan __gwb_driver_busy__ locks idempotently."""
+    raw_name = str(await page.evaluate("() => String(window.name || '')"))
+    is_busy_tag, exp_ms = _parse_driver_busy_name(raw_name, gw)
+    now_ms = int(time.time() * 1000)
+
+    if is_busy_tag:
+        is_expired = exp_ms is not None and exp_ms <= now_ms
+        in_mem_busy = getattr(page, "_gwb_driver_busy", False) is True
+        can_reclaim_orphan = (
+            bool(job_lock_held)
+            and bool(cdp_locked)
+            and not in_mem_busy
+            and not await _safe_is_generating(gw, page)
+        )
+        if is_expired or can_reclaim_orphan:
+            await page.evaluate("n => { window.name = n; }", "")
+            reason_tag = "expired" if is_expired else "orphan_with_job_and_cdp_lock"
+            _append_alpha_event(
+                state_dir,
+                f"reclaimed {reason_tag} driver_busy window.name={raw_name!r}",
+                create_dir=create_event_dir,
+            )
+            return ""
+        err = RuntimeError("Alpha persistent chat is currently owned by another active run")
+        setattr(err, "_alpha_polite_skip", True)
+        raise err
+
+    busy_fn = getattr(gw, "_is_driver_busy_page", None)
+    if callable(busy_fn) and await busy_fn(page):
+        err = RuntimeError("Alpha persistent chat is currently owned by another active run")
+        setattr(err, "_alpha_polite_skip", True)
+        raise err
+    return raw_name
+
+
+async def _release_tab_owner_safely(
+    page: Any,
+    gw: Any,
+    *,
+    owner: str,
+    created_page: bool,
+    orig_name: str | None,
+    owner_written: bool,
+) -> None:
+    """Idempotently clear/restore our window.name owner lease in finally without leaking orphan __gwb_driver_busy__."""
+    if page is None:
+        return
+    try:
+        if page.is_closed():
+            return
+    except Exception:
+        return
+
+    is_owned = False
+    for attempt in range(2):
+        try:
+            is_owned = bool(await page.evaluate("owner => window.name === owner", owner))
+            break
+        except Exception:
+            if attempt == 0:
+                await asyncio.sleep(0.05)
+
+    cur_name = ""
+    if not is_owned:
+        try:
+            cur_name = str(await page.evaluate("() => String(window.name || '')"))
+        except Exception:
+            cur_name = ""
+        if cur_name == owner:
+            is_owned = True
+        else:
+            is_busy_cur, exp_ms_cur = _parse_driver_busy_name(cur_name, gw)
+            if is_busy_cur and exp_ms_cur is not None and exp_ms_cur <= int(time.time() * 1000):
+                try:
+                    await page.evaluate("n => { window.name = n; }", "")
+                except Exception:
+                    pass
+
+    if created_page:
+        if is_owned or owner_written:
+            if is_owned:
+                try:
+                    await page.evaluate("n => { window.name = n; }", "")
+                except Exception:
+                    pass
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+        return
+
+    if is_owned:
+        safe_restore = (
+            ""
+            if (orig_name is None or _parse_driver_busy_name(orig_name, gw)[0])
+            else orig_name
+        )
+        for attempt in range(2):
+            try:
+                await page.evaluate("n => { window.name = n; }", safe_restore)
+                break
+            except Exception:
+                if attempt == 0:
+                    await asyncio.sleep(0.05)
 
 
 async def _set_tab_owner(page: Any, owner: str, *, add_init: bool = True) -> None:
@@ -935,16 +1109,40 @@ def _backoff_state_path(state_dir: Path) -> Path:
 
 
 def _load_alpha_backoff(state_dir: Path) -> dict[str, Any]:
+    default_state: dict[str, Any] = {
+        "consecutive_failures": 0,
+        "next_allowed_at": 0.0,
+        "last_error": "",
+        "degraded": False,
+        "recovery_required": False,
+        "stage": "healthy",
+    }
     path = _backoff_state_path(state_dir)
     if not path.is_file():
-        return {"consecutive_failures": 0, "next_allowed_at": 0.0, "last_error": ""}
+        return dict(default_state)
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
-            return loaded
+            failures = int(loaded.get("consecutive_failures") or 0)
+            degraded = bool(loaded.get("degraded", failures >= _DEGRADED_FAILURE_THRESHOLD))
+            recovery_req = bool(
+                loaded.get("recovery_required", failures >= _SESSION_RECOVERY_FAILURE_THRESHOLD)
+            )
+            merged = dict(default_state)
+            merged.update(loaded)
+            merged["consecutive_failures"] = failures
+            merged["degraded"] = degraded
+            merged["recovery_required"] = recovery_req
+            if "stage" not in loaded:
+                merged["stage"] = (
+                    "degraded"
+                    if degraded
+                    else ("session_recovery" if recovery_req else ("retry_backoff" if failures > 0 else "healthy"))
+                )
+            return merged
     except (OSError, ValueError):
         pass
-    return {"consecutive_failures": 0, "next_allowed_at": 0.0, "last_error": ""}
+    return dict(default_state)
 
 
 def _record_alpha_backoff(
@@ -958,19 +1156,32 @@ def _record_alpha_backoff(
     state_dir.mkdir(parents=True, exist_ok=True)
     prev = _load_alpha_backoff(state_dir)
     failures = int(prev.get("consecutive_failures") or 0) + 1
+    degraded = failures >= _DEGRADED_FAILURE_THRESHOLD
+    recovery_required = failures >= _SESSION_RECOVERY_FAILURE_THRESHOLD
     delay = min(max_sec, base_sec * (2 ** (failures - 1)))
     now_ts = time.time()
     next_ts = now_ts + delay
+    clean_reason = str(reason or "unknown")[:200]
+    stage = "degraded" if degraded else ("session_recovery" if recovery_required else "retry_backoff")
     state = {
         "consecutive_failures": failures,
         "backoff_seconds": delay,
         "next_allowed_at": next_ts,
         "next_allowed_iso": datetime.fromtimestamp(next_ts).isoformat(timespec="seconds"),
-        "last_error": str(reason or "unknown")[:200],
+        "last_error": clean_reason,
         "raw_reply_path": str(raw_reply_path or ""),
+        "degraded": degraded,
+        "recovery_required": recovery_required,
+        "stage": stage,
         "updated_at": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
     }
     _atomic_write_text(_backoff_state_path(state_dir), json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    if degraded:
+        _record_alpha_critical_alert(
+            state_dir,
+            kind="alpha_supervisor_degraded",
+            detail=f"consecutive_failures={failures} backoff={delay}s reason={clean_reason}",
+        )
     return state
 
 
@@ -979,7 +1190,12 @@ def _clear_alpha_backoff(state_dir: Path) -> None:
     if not path.exists():
         return
     prev = _load_alpha_backoff(state_dir)
-    if int(prev.get("consecutive_failures") or 0) == 0 and float(prev.get("next_allowed_at") or 0.0) == 0.0:
+    if (
+        int(prev.get("consecutive_failures") or 0) == 0
+        and float(prev.get("next_allowed_at") or 0.0) == 0.0
+        and not bool(prev.get("degraded"))
+        and not bool(prev.get("recovery_required"))
+    ):
         return
     state = {
         "consecutive_failures": 0,
@@ -988,9 +1204,275 @@ def _clear_alpha_backoff(state_dir: Path) -> None:
         "next_allowed_iso": "",
         "last_error": "",
         "raw_reply_path": "",
+        "degraded": False,
+        "recovery_required": False,
+        "stage": "healthy",
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
     _atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+
+
+def _is_polite_busy_skip_error(exc: BaseException) -> bool:
+    if getattr(exc, "_alpha_polite_skip", False) is True:
+        return True
+    msg = str(exc or "").lower()
+    return (
+        "busy with another active job" in msg
+        or "owned by another active run" in msg
+        or "still generating after bounded wait" in msg
+    )
+
+
+def _mark_alpha_backoff_once(
+    state_dir: Path,
+    exc: BaseException,
+    *,
+    reason: str | None = None,
+    raw_reply_path: str = "",
+    recorded_box: list[bool] | None = None,
+) -> dict[str, Any] | None:
+    box = recorded_box if recorded_box is not None else _CURRENT_BACKOFF_BOX.get()
+    if (box is not None and box[0]) or _is_polite_busy_skip_error(exc):
+        return None
+    first_line = str(exc or "").splitlines()[0].strip() if str(exc or "").strip() else ""
+    reason_text = reason or (f"{type(exc).__name__}: {first_line[:160]}" if first_line else type(exc).__name__)
+    state = _record_alpha_backoff(state_dir, reason=reason_text, raw_reply_path=raw_reply_path)
+    if box is not None:
+        box[0] = True
+    return state
+
+
+def _is_recoverable_ui_error(exc: BaseException, gw: Any) -> bool:
+    if isinstance(exc, gw._AccountRiskError) or _is_polite_busy_skip_error(exc):
+        return False
+    tool_err_cls = getattr(gw, "ToolError", None)
+    if tool_err_cls is not None and isinstance(exc, tool_err_cls):
+        return True
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    return "timeout" in type(exc).__name__.lower()
+
+
+async def _clear_stale_editor_draft(page: Any, gw: Any | None = None) -> int:
+    """Idempotently clear stale/oversized prompt draft in Gemini editor without rAF dependency."""
+    if not hasattr(page, "evaluate"):
+        return 0
+    try:
+        cleared = await page.evaluate(
+            """() => {
+                const selectors = [
+                    'textarea[aria-label="描述任务"]',
+                    'textarea[aria-label*="task" i]',
+                    'div.ql-editor[contenteditable="true"]',
+                    'rich-textarea [contenteditable="true"]:not(.ql-clipboard)',
+                    '[role="textbox"][contenteditable="true"]'
+                ];
+                let removed = 0;
+                for (const sel of selectors) {
+                    for (const el of document.querySelectorAll(sel)) {
+                        if (el.classList && el.classList.contains('ql-clipboard')) continue;
+                        if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+                            const prev = (el.value || '').length;
+                            if (prev > 0) {
+                                el.focus();
+                                el.value = '';
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                removed = Math.max(removed, prev);
+                            }
+                        } else if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
+                            const prev = (el.innerText || el.textContent || '').trim().length;
+                            if (prev > 0) {
+                                el.focus();
+                                el.innerHTML = '<p><br></p>';
+                                el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+                                removed = Math.max(removed, prev);
+                            }
+                        }
+                    }
+                }
+                return removed;
+            }"""
+        )
+        return int(cleared) if isinstance(cleared, (int, float)) and not isinstance(cleared, bool) else 0
+    except Exception:
+        return 0
+
+
+def _prompt_fingerprint(prompt: str) -> str:
+    compact = re.sub(r"\s+", " ", str(prompt or "").strip())
+    return compact[:72]
+
+
+async def _capture_submission_baseline(page: Any, gw: Any, prompt: str) -> dict[str, Any]:
+    resp_count, resp_text = await gw._extract_last_response(page)
+    fp = _prompt_fingerprint(prompt)
+    uq_count = 0
+    last_uq_has_fp = False
+    has_dom_uq = False
+    if hasattr(page, "evaluate"):
+        try:
+            snap = await page.evaluate(
+                """(fp) => {
+                    const uqs = document.querySelectorAll('user-query');
+                    const last = uqs.length ? (uqs[uqs.length - 1].innerText || '') : '';
+                    const norm = last.replace(/\\s+/g, ' ').trim();
+                    return { uqCount: uqs.length, hasFp: Boolean(fp && norm.includes(fp)) };
+                }""",
+                fp,
+            )
+            if isinstance(snap, dict) and isinstance(snap.get("uqCount"), int):
+                has_dom_uq = True
+                uq_count = int(snap["uqCount"])
+                last_uq_has_fp = bool(snap.get("hasFp"))
+        except Exception:
+            has_dom_uq = False
+    return {
+        "resp_count": resp_count,
+        "resp_text": resp_text,
+        "has_dom_uq": has_dom_uq,
+        "uq_count": uq_count,
+        "last_uq_has_fp": last_uq_has_fp,
+        "fp": fp,
+    }
+
+
+async def _was_prompt_already_submitted(
+    page: Any, gw: Any, baseline: dict[str, Any], prompt: str
+) -> bool:
+    if await _safe_is_generating(gw, page):
+        return True
+    fp = str(baseline.get("fp") or _prompt_fingerprint(prompt))
+    if baseline.get("has_dom_uq") and hasattr(page, "evaluate"):
+        try:
+            snap = await page.evaluate(
+                """(fp) => {
+                    const uqs = document.querySelectorAll('user-query');
+                    const last = uqs.length ? (uqs[uqs.length - 1].innerText || '') : '';
+                    const norm = last.replace(/\\s+/g, ' ').trim();
+                    return { uqCount: uqs.length, hasFp: Boolean(fp && norm.includes(fp)) };
+                }""",
+                fp,
+            )
+            if isinstance(snap, dict) and isinstance(snap.get("uqCount"), int):
+                if int(snap["uqCount"]) > int(baseline.get("uq_count") or 0):
+                    return True
+                if bool(snap.get("hasFp")) and not bool(baseline.get("last_uq_has_fp")):
+                    return True
+        except Exception:
+            pass
+    try:
+        cur_cnt, cur_txt = await gw._extract_last_response(page)
+        if cur_cnt > int(baseline.get("resp_count") or 0) and bool(cur_txt):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def _controlled_page_reload(page: Any, gw: Any, *, timeout_ms: int = 30000) -> bool:
+    reload_fn = getattr(gw, "_safe_reload", None)
+    if callable(reload_fn) and (hasattr(page, "reload") or reload_fn is not _ORIG_GW_SAFE_RELOAD):
+        await reload_fn(page, timeout_ms=timeout_ms)
+        return True
+    if hasattr(page, "reload"):
+        await page.reload(wait_until="commit", timeout=timeout_ms)
+        return True
+    return False
+
+
+async def _recover_alpha_page_and_task_session(
+    page: Any,
+    gw: Any,
+    *,
+    base: str,
+    chat_id: str,
+    persistent: bool,
+    owner: str,
+    cfg: dict[str, Any],
+    busy_wait_s: float,
+    state_dir: Path | None = None,
+    create_event_dir: bool = False,
+) -> bool:
+    """Controlled Tier-2 recovery: check risk -> _safe_reload -> clear oversized draft -> verify remy or recreate Task chat with double check."""
+    gw._raise_if_issue(await gw._page_state_issue(page))
+    if await _safe_is_generating(gw, page):
+        if not await _call_wait_idle_before_send(gw, page, busy_wait_s):
+            err = RuntimeError(
+                f"Alpha persistent chat is still generating after bounded wait ({busy_wait_s:.0f}s); aborted without preemption"
+            )
+            setattr(err, "_alpha_polite_skip", True)
+            raise err
+
+    reloaded = await _controlled_page_reload(page, gw, timeout_ms=30000)
+    await _set_tab_owner(page, owner, add_init=False)
+    await _wait_page_ready(page, gw, timeout_s=15.0, expected_base=base)
+    await _verify_alpha_session(page, gw, base, cfg)
+    cleared_chars = await _clear_stale_editor_draft(page, gw)
+
+    if persistent and chat_id:
+        cur_cid = gw._extract_chat_id(getattr(page, "url", "") or "")
+        if cur_cid != chat_id:
+            await gw._safe_goto(page, f"{base}/{chat_id}", timeout_ms=30000)
+            await _set_tab_owner(page, owner, add_init=False)
+            await _wait_page_ready(page, gw, timeout_s=15.0, expected_base=base)
+            await _verify_alpha_session(page, gw, base, cfg)
+            cleared_chars = max(cleared_chars, await _clear_stale_editor_draft(page, gw))
+            cur_cid = gw._extract_chat_id(getattr(page, "url", "") or "")
+
+        is_task_chat = cur_cid == chat_id and await gw._is_existing_task_chat(page, wait_s=3.0)
+        if is_task_chat:
+            if not await _call_wait_idle_before_send(gw, page, busy_wait_s):
+                err = RuntimeError(
+                    f"Alpha persistent chat is still generating after bounded wait ({busy_wait_s:.0f}s); aborted without preemption"
+                )
+                setattr(err, "_alpha_polite_skip", True)
+                raise err
+            cleared_chars = max(cleared_chars, await _clear_stale_editor_draft(page, gw))
+            await gw._require_task_mode(page, select=False)
+            _append_alpha_event(
+                state_dir,
+                f"recovery: reloaded={reloaded} persistent Task chat {chat_id} remy_verified=True draft_cleared={cleared_chars}",
+                create_dir=create_event_dir,
+            )
+            return False
+
+    # Persistent session lost or detached from Task mode -> clean navigate to alphaBase and double-verify Task mode (0 downgrade).
+    await gw._safe_goto(page, base, timeout_ms=30000)
+    await _set_tab_owner(page, owner, add_init=False)
+    await _wait_page_ready(page, gw, timeout_s=15.0, expected_base=base)
+    await _verify_alpha_session(page, gw, base, cfg)
+    cleared_chars = max(cleared_chars, await _clear_stale_editor_draft(page, gw))
+    if gw._app_base_url(getattr(page, "url", "") or "") != base or gw._extract_chat_id(getattr(page, "url", "") or ""):
+        raise gw.ToolError("Alpha recovery failed to open clean alphaBase new chat; regular chat downgrade forbidden")
+    await gw._require_task_mode(page, select=True)
+    await gw._require_task_mode(page, select=False)
+    _append_alpha_event(
+        state_dir,
+        f"recovery: reloaded={reloaded} recreated clean Task chat on {base} task_double_verified=True draft_cleared={cleared_chars}",
+        create_dir=create_event_dir,
+    )
+    return True
+
+
+def _collect_stage_timings(gw: Any, *, response_wait_ms: int | None = None) -> dict[str, Any] | None:
+    raw = getattr(gw, "_LAST_SEND_STAGE_TIMINGS", None)
+    if not isinstance(raw, dict):
+        raw = getattr(gw, "_LAST_STAGE_TIMINGS", None)
+    merged: dict[str, Any] = {}
+    if isinstance(_LAST_ALPHA_STAGE_TIMINGS, dict):
+        merged.update(_LAST_ALPHA_STAGE_TIMINGS)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    if response_wait_ms is not None and merged and not merged.get("response_wait_ms"):
+        merged["response_wait_ms"] = response_wait_ms
+    return merged if merged else None
+
+
+def _format_stage_timings(gw: Any) -> str:
+    merged = _collect_stage_timings(gw)
+    if not merged:
+        return ""
+    return json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
 
 
 def _record_alpha_critical_alert(state_dir: Path, *, kind: str, detail: str) -> None:
@@ -1077,8 +1559,18 @@ async def _verify_alpha_session(
             )
 
 
-async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg: dict) -> str:
+async def _alpha_task(
+    prompt: str,
+    cdp_url: str,
+    launch: bool,
+    timeout: int,
+    cfg: dict,
+    *,
+    job_lock_held: bool | None = None,
+) -> str:
     """Run Alpha Task-mode mining/advisory on persistent Task chat or temp Task tab."""
+    global _LAST_ALPHA_STAGE_TIMINGS
+    _LAST_ALPHA_STAGE_TIMINGS = None
     gw = gemini_web_tools
     cdp_port = _validate_local_cdp_url(cdp_url)
     base = cfg["alphaBase"]
@@ -1086,6 +1578,7 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
         raise ValueError("Alpha account route missing")
 
     state_dir = _resolve_alpha_state_dir(cfg)
+    has_explicit_report_dir = bool(cfg.get("reportDir"))
     raw_dir = state_dir / "raw_replies"
     busy_wait_s = _resolve_busy_wait_sec(cfg, timeout)
     persistent = bool(cfg.get("persistentTaskChat", False))
@@ -1095,21 +1588,39 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
     enable_mcp = bool(cfg.get("enableMcp", False))
     files = [str(p) for p in (cfg.get("files") or []) if isinstance(p, str) and p.strip()]
     owner = gw._DRIVER_BUSY_TAB_NAME + ":" + str(int((time.time() + timeout + 120) * 1000))
+    effective_job_lock_held = (
+        _CURRENT_JOB_LOCK_HELD.get() if job_lock_held is None else bool(job_lock_held)
+    )
+
+    prev_backoff = _load_alpha_backoff(state_dir)
+    prev_failures = int(prev_backoff.get("consecutive_failures") or 0)
+    need_startup_recovery = (
+        bool(prev_backoff.get("recovery_required"))
+        or prev_failures >= _SESSION_RECOVERY_FAILURE_THRESHOLD
+    )
+
+    outer_box = _CURRENT_BACKOFF_BOX.get()
+    local_box = outer_box if outer_box is not None else [False]
+    box_token = _CURRENT_BACKOFF_BOX.set(local_box) if outer_box is None else None
 
     cdp_lock = browser_tools.cdp_lock_for(cdp_url)
+    lock_acquired = False
     try:
-        await asyncio.wait_for(cdp_lock.acquire(), timeout=busy_wait_s)
-    except asyncio.TimeoutError as exc:
-        _record_alpha_critical_alert(
-            state_dir,
-            kind="cdp_9223_busy_timeout",
-            detail=f"CDP {cdp_port} lock held longer than {busy_wait_s:.0f}s; skipped without preemption",
-        )
-        raise RuntimeError(
-            f"Alpha Edge CDP {cdp_port} is busy with another active job; waited {busy_wait_s:.0f}s without preemption"
-        ) from exc
+        try:
+            await asyncio.wait_for(cdp_lock.acquire(), timeout=busy_wait_s)
+            lock_acquired = True
+        except asyncio.TimeoutError as exc:
+            _record_alpha_critical_alert(
+                state_dir,
+                kind="cdp_9223_busy_timeout",
+                detail=f"CDP {cdp_port} lock held longer than {busy_wait_s:.0f}s; skipped without preemption",
+            )
+            busy_err = RuntimeError(
+                f"Alpha Edge CDP {cdp_port} is busy with another active job; waited {busy_wait_s:.0f}s without preemption"
+            )
+            setattr(busy_err, "_alpha_polite_skip", True)
+            raise busy_err from exc
 
-    try:
         async with gw.async_playwright() as pw:
             try:
                 browser = await browser_tools._connect_cdp(pw, cdp_url, launch)
@@ -1119,13 +1630,18 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
                     kind="cdp_9223_unreachable",
                     detail=f"Isolated Edge CDP {cdp_port} ({cdp_url}) unreachable; fallback to 9222 forbidden: {exc}",
                 )
-                raise RuntimeError(
+                unreach_err = RuntimeError(
                     f"Isolated Alpha Edge CDP {cdp_port} ({cdp_url}) unreachable (fallback to 9222 forbidden): {exc}"
-                ) from exc
+                )
+                _mark_alpha_backoff_once(state_dir, unreach_err)
+                raise unreach_err from exc
 
             page = None
             created_page = False
             orig_name: str | None = None
+            owner_written = False
+            did_session_recovery = False
+            resp_wait_started_at: float | None = None
             try:
                 main = (
                     next((p for p in browser_tools._all_pages(browser) if gw._extract_chat_id(p.url) == chat_id), None)
@@ -1139,59 +1655,178 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
                 if persistent and chat_id:
                     if main is not None:
                         page = main
-                        orig_name = str(await page.evaluate("() => String(window.name || '')"))
-                        busy_fn = getattr(gw, "_is_driver_busy_page", None)
-                        if callable(busy_fn) and await busy_fn(page):
-                            raise RuntimeError("Alpha persistent chat is currently owned by another active run")
+                        orig_name = await _reclaim_or_check_driver_busy_lock(
+                            page,
+                            gw,
+                            job_lock_held=effective_job_lock_held,
+                            cdp_locked=cdp_lock.locked(),
+                            state_dir=state_dir,
+                            create_event_dir=has_explicit_report_dir,
+                        )
                         await _set_tab_owner(page, owner, add_init=False)
+                        owner_written = True
                     else:
                         ctx = browser.contexts[0] if getattr(browser, "contexts", None) else await browser.new_context()
                         page = await ctx.new_page()
                         created_page = True
                         await _set_tab_owner(page, owner, add_init=True)
+                        owner_written = True
                         await gw._safe_goto(page, f"{base}/{chat_id}", timeout_ms=30000)
                         await _set_tab_owner(page, owner, add_init=False)
-                    await _wait_page_ready(page, gw, timeout_s=15.0, expected_base=base)
-                    await _verify_alpha_session(page, gw, base, cfg)
 
-                    cur_cid = gw._extract_chat_id(page.url)
-                    is_task_chat = cur_cid == chat_id and await gw._is_existing_task_chat(page, wait_s=3.0)
-                    if is_task_chat:
-                        if not await _call_wait_idle_before_send(gw, page, busy_wait_s):
-                            raise RuntimeError(
-                                f"Alpha persistent chat is still generating after bounded wait ({busy_wait_s:.0f}s); aborted without preemption"
-                            )
-                        use_new_chat = False
-                        print(f"Edge CDP {cdp_port}, persistent Task chat {chat_id}, mcp={enable_mcp}", flush=True)
+                    if need_startup_recovery:
+                        use_new_chat = await _recover_alpha_page_and_task_session(
+                            page,
+                            gw,
+                            base=base,
+                            chat_id=chat_id,
+                            persistent=persistent,
+                            owner=owner,
+                            cfg=cfg,
+                            busy_wait_s=busy_wait_s,
+                            state_dir=state_dir,
+                            create_event_dir=has_explicit_report_dir,
+                        )
+                        did_session_recovery = True
                     else:
-                        # Old chat ID missing or not a Task thread -> recreate cleanly in Task mode.
-                        if gw._extract_chat_id(page.url):
-                            await gw._safe_goto(page, base, timeout_ms=30000)
-                        await _set_tab_owner(page, owner, add_init=False)
-                        await _verify_alpha_session(page, gw, base, cfg)
-                        await gw._require_task_mode(page, select=True)
-                        use_new_chat = True
-                        print(f"Edge CDP {cdp_port}, persistent chat {chat_id} unavailable; recreated Task chat", flush=True)
+                        try:
+                            await _wait_page_ready(page, gw, timeout_s=15.0, expected_base=base)
+                            await _verify_alpha_session(page, gw, base, cfg)
+
+                            cur_cid = gw._extract_chat_id(page.url)
+                            is_task_chat = cur_cid == chat_id and await gw._is_existing_task_chat(page, wait_s=3.0)
+                            if is_task_chat:
+                                if not await _call_wait_idle_before_send(gw, page, busy_wait_s):
+                                    busy_gen_err = RuntimeError(
+                                        f"Alpha persistent chat is still generating after bounded wait ({busy_wait_s:.0f}s); aborted without preemption"
+                                    )
+                                    setattr(busy_gen_err, "_alpha_polite_skip", True)
+                                    raise busy_gen_err
+                                use_new_chat = False
+                                print(f"Edge CDP {cdp_port}, persistent Task chat {chat_id}, mcp={enable_mcp}", flush=True)
+                            else:
+                                # Old chat ID missing or not a Task thread -> recreate cleanly in Task mode.
+                                if gw._extract_chat_id(page.url):
+                                    await gw._safe_goto(page, base, timeout_ms=30000)
+                                await _set_tab_owner(page, owner, add_init=False)
+                                await _verify_alpha_session(page, gw, base, cfg)
+                                if gw._app_base_url(page.url) != base or gw._extract_chat_id(page.url):
+                                    raise gw.ToolError(
+                                        "Failed to navigate to clean alphaBase for Task recreation; regular chat downgrade forbidden"
+                                    )
+                                await gw._require_task_mode(page, select=True)
+                                use_new_chat = True
+                                print(f"Edge CDP {cdp_port}, persistent chat {chat_id} unavailable; recreated Task chat", flush=True)
+                        except Exception as prep_exc:
+                            if (
+                                not _is_recoverable_ui_error(prep_exc, gw)
+                                or (prev_failures + 1) < _SESSION_RECOVERY_FAILURE_THRESHOLD
+                                or did_session_recovery
+                            ):
+                                raise
+                            use_new_chat = await _recover_alpha_page_and_task_session(
+                                page,
+                                gw,
+                                base=base,
+                                chat_id=chat_id,
+                                persistent=persistent,
+                                owner=owner,
+                                cfg=cfg,
+                                busy_wait_s=busy_wait_s,
+                                state_dir=state_dir,
+                                create_event_dir=has_explicit_report_dir,
+                            )
+                            did_session_recovery = True
                 else:
                     page = await (main.context if main else browser.contexts[0]).new_page()
                     created_page = True
                     await _set_tab_owner(page, owner, add_init=True)
-                    await gw._safe_goto(page, base, timeout_ms=30000)
-                    await _set_tab_owner(page, owner, add_init=False)
-                    await _verify_alpha_session(page, gw, base, cfg)
-                    await gw._require_task_mode(page, select=True)
-                    if gw._app_base_url(page.url) != base or gw._extract_chat_id(page.url):
-                        raise RuntimeError("Unexpected account or chat before Alpha task")
+                    owner_written = True
+                    if need_startup_recovery:
+                        use_new_chat = await _recover_alpha_page_and_task_session(
+                            page,
+                            gw,
+                            base=base,
+                            chat_id="",
+                            persistent=False,
+                            owner=owner,
+                            cfg=cfg,
+                            busy_wait_s=busy_wait_s,
+                            state_dir=state_dir,
+                            create_event_dir=has_explicit_report_dir,
+                        )
+                        did_session_recovery = True
+                    else:
+                        await gw._safe_goto(page, base, timeout_ms=30000)
+                        await _set_tab_owner(page, owner, add_init=False)
+                        await _verify_alpha_session(page, gw, base, cfg)
+                        await gw._require_task_mode(page, select=True)
+                        if gw._app_base_url(page.url) != base or gw._extract_chat_id(page.url):
+                            raise RuntimeError("Unexpected account or chat before Alpha task")
                     print(f"Edge CDP {cdp_port}, route {base}, main matched: {bool(main)}", flush=True)
 
-                prev_count, prev_text = await gw._send_prompt_on_page(
-                    page, prompt, files, enable_mcp=enable_mcp, new_chat=use_new_chat, task_mode=True
-                )
+                baseline = await _capture_submission_baseline(page, gw, prompt)
+                try:
+                    prev_count, prev_text = await gw._send_prompt_on_page(
+                        page, prompt, files, enable_mcp=enable_mcp, new_chat=use_new_chat, task_mode=True
+                    )
+                except Exception as send_exc:
+                    if not _is_recoverable_ui_error(send_exc, gw):
+                        raise
+                    await _verify_alpha_session(page, gw, base, cfg)
+                    if await _was_prompt_already_submitted(page, gw, baseline, prompt):
+                        prev_count = int(baseline["resp_count"])
+                        prev_text = str(baseline["resp_text"])
+                        _append_alpha_event(
+                            state_dir,
+                            f"recovered in-round: prompt already submitted despite {type(send_exc).__name__} (duplicate resend prevented)",
+                            create_dir=has_explicit_report_dir,
+                        )
+                    elif (prev_failures + 1) >= _SESSION_RECOVERY_FAILURE_THRESHOLD and not did_session_recovery:
+                        use_new_chat = await _recover_alpha_page_and_task_session(
+                            page,
+                            gw,
+                            base=base,
+                            chat_id=chat_id,
+                            persistent=persistent,
+                            owner=owner,
+                            cfg=cfg,
+                            busy_wait_s=busy_wait_s,
+                            state_dir=state_dir,
+                            create_event_dir=has_explicit_report_dir,
+                        )
+                        did_session_recovery = True
+                        prev_count, prev_text = await gw._send_prompt_on_page(
+                            page, prompt, files, enable_mcp=enable_mcp, new_chat=use_new_chat, task_mode=True
+                        )
+                    else:
+                        # Tier-1 in-round relocate & draft cleanup retry (without full reload)
+                        cleared_in_round = await _clear_stale_editor_draft(page, gw)
+                        await _wait_page_ready(page, gw, timeout_s=5.0, expected_base=base)
+                        await _verify_alpha_session(page, gw, base, cfg)
+                        if use_new_chat or not gw._extract_chat_id(getattr(page, "url", "") or ""):
+                            await gw._require_task_mode(page, select=True)
+                        else:
+                            await gw._require_task_mode(page, select=False)
+                        if await _was_prompt_already_submitted(page, gw, baseline, prompt):
+                            prev_count = int(baseline["resp_count"])
+                            prev_text = str(baseline["resp_text"])
+                        else:
+                            _append_alpha_event(
+                                state_dir,
+                                f"in-round relocate retry after {type(send_exc).__name__} (draft_cleared={cleared_in_round})",
+                                create_dir=has_explicit_report_dir,
+                            )
+                            prev_count, prev_text = await gw._send_prompt_on_page(
+                                page, prompt, files, enable_mcp=enable_mcp, new_chat=use_new_chat, task_mode=True
+                            )
+
                 cur_cid_after_send = gw._extract_chat_id(page.url) or chat_id
                 if cur_cid_after_send:
                     gw.bind_chat_cdp_url(cur_cid_after_send, cdp_url, url=page.url)
                 print("Task selected and verified before send", flush=True)
 
+                resp_wait_started_at = time.monotonic()
                 last: str | None = None
                 invalid_ticks = 0
                 for _ in range(timeout):
@@ -1214,6 +1849,8 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
                         continue
                     advice = _parse_alpha_advice(raw, allow_repair=False)
                     if advice is not None:
+                        resp_ms = int(round((time.monotonic() - resp_wait_started_at) * 1000))
+                        _LAST_ALPHA_STAGE_TIMINGS = _collect_stage_timings(gw, response_wait_ms=resp_ms)
                         _clear_alpha_backoff(state_dir)
                         return _serialize_alpha_advice(advice)
                     invalid_ticks += 1
@@ -1223,14 +1860,18 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
                             raw, allow_repair=True, raw_dump_dir=raw_dir, meta_out=repair_meta
                         )
                         if repaired_advice is not None:
+                            resp_ms = int(round((time.monotonic() - resp_wait_started_at) * 1000))
+                            _LAST_ALPHA_STAGE_TIMINGS = _collect_stage_timings(gw, response_wait_ms=resp_ms)
                             _clear_alpha_backoff(state_dir)
                             return _serialize_alpha_advice(repaired_advice)
-                        _record_alpha_backoff(
+                        bad_err = RuntimeError("invalid alpha advice")
+                        _mark_alpha_backoff_once(
                             state_dir,
+                            bad_err,
                             reason="invalid alpha advice",
                             raw_reply_path=str(repair_meta.get("raw_path") or ""),
                         )
-                        raise RuntimeError("invalid alpha advice")
+                        raise bad_err
 
                 if last:
                     repair_meta = {}
@@ -1238,36 +1879,56 @@ async def _alpha_task(prompt: str, cdp_url: str, launch: bool, timeout: int, cfg
                         last, allow_repair=True, raw_dump_dir=raw_dir, meta_out=repair_meta
                     )
                     if repaired_advice is not None:
+                        resp_ms = int(round((time.monotonic() - resp_wait_started_at) * 1000))
+                        _LAST_ALPHA_STAGE_TIMINGS = _collect_stage_timings(gw, response_wait_ms=resp_ms)
                         _clear_alpha_backoff(state_dir)
                         return _serialize_alpha_advice(repaired_advice)
-                    _record_alpha_backoff(
+                    timeout_bad_err = RuntimeError("Task mode confirmed but no complete Alpha advice returned")
+                    _mark_alpha_backoff_once(
                         state_dir,
+                        timeout_bad_err,
                         reason="timeout with invalid alpha advice",
                         raw_reply_path=str(repair_meta.get("raw_path") or ""),
                     )
-                else:
-                    _record_alpha_backoff(state_dir, reason="timeout with no alpha advice")
-                raise RuntimeError("Task mode confirmed but no complete Alpha advice returned")
+                    raise timeout_bad_err
+
+                timeout_empty_err = RuntimeError("Task mode confirmed but no complete Alpha advice returned")
+                _mark_alpha_backoff_once(
+                    state_dir,
+                    timeout_empty_err,
+                    reason="timeout with no alpha advice",
+                )
+                raise timeout_empty_err
             except gw._AccountRiskError as exc:
                 _record_alpha_critical_alert(state_dir, kind="alpha_session_risk", detail=str(exc))
-                _record_alpha_backoff(state_dir, reason=f"account_risk:{str(exc)[:120]}")
+                _mark_alpha_backoff_once(state_dir, exc, reason=f"account_risk:{str(exc)[:120]}")
+                raise
+            except Exception as exc:
+                if resp_wait_started_at is not None:
+                    resp_ms = int(round((time.monotonic() - resp_wait_started_at) * 1000))
+                    _LAST_ALPHA_STAGE_TIMINGS = _collect_stage_timings(gw, response_wait_ms=resp_ms)
+                else:
+                    _LAST_ALPHA_STAGE_TIMINGS = _collect_stage_timings(gw)
+                _mark_alpha_backoff_once(state_dir, exc)
                 raise
             finally:
-                if page is not None and not page.is_closed():
-                    try:
-                        is_owned = await page.evaluate("owner => window.name === owner", owner)
-                    except Exception:
-                        is_owned = False
-                    if created_page and is_owned:
-                        await page.close()
-                    elif not created_page and orig_name is not None and is_owned:
-                        try:
-                            await page.evaluate("n => { window.name = n; }", orig_name)
-                        except Exception:
-                            pass
+                await _release_tab_owner_safely(
+                    page,
+                    gw,
+                    owner=owner,
+                    created_page=created_page,
+                    orig_name=orig_name,
+                    owner_written=owner_written,
+                )
                 await browser.close()
     finally:
-        cdp_lock.release()
+        if lock_acquired:
+            cdp_lock.release()
+        if box_token is not None:
+            try:
+                _CURRENT_BACKOFF_BOX.reset(box_token)
+            except ValueError:
+                pass
 
 
 def _is_alpha_supervisor_job(name: str, cfg: dict[str, Any]) -> bool:
@@ -1320,8 +1981,9 @@ async def run_wake_job(name: str) -> Path:
                 backoff = _load_alpha_backoff(report_dir)
                 next_allowed = float(backoff.get("next_allowed_at") or 0.0)
                 if next_allowed > time.time():
+                    degraded_tag = " [degraded=true]" if backoff.get("degraded") else ""
                     note(
-                        f"skipped: backoff active until {backoff.get('next_allowed_iso') or int(next_allowed)} "
+                        f"skipped: backoff active{degraded_tag} until {backoff.get('next_allowed_iso') or int(next_allowed)} "
                         f"({backoff.get('last_error') or 'previous failure'})"
                     )
                     return report_dir
@@ -1333,11 +1995,36 @@ async def run_wake_job(name: str) -> Path:
                 f"start CDP {cdp_port} {cfg['alphaBase']} persistent={bool(cfg.get('persistentTaskChat', False))} "
                 f"mcp={enable_mcp} timeout={timeout_sec}s"
             )
+            global _LAST_ALPHA_STAGE_TIMINGS
+            _LAST_ALPHA_STAGE_TIMINGS = None
+            run_backoff_box = [False]
+            box_tok = _CURRENT_BACKOFF_BOX.set(run_backoff_box)
             try:
                 reply = await _alpha_task(alpha_prompt, cdp_url, launch_edge, timeout_sec, cfg)
             except Exception as exc:
-                note(f"failed {type(exc).__name__} {str(exc).splitlines()[0][:120]}")
+                if isinstance(exc, gemini_web_tools._AccountRiskError) and not run_backoff_box[0]:
+                    _record_alpha_critical_alert(report_dir, kind="alpha_session_risk", detail=str(exc))
+                    _mark_alpha_backoff_once(
+                        report_dir,
+                        exc,
+                        reason=f"account_risk:{str(exc)[:120]}",
+                        recorded_box=run_backoff_box,
+                    )
+                else:
+                    _mark_alpha_backoff_once(report_dir, exc, recorded_box=run_backoff_box)
+                timings_str = _format_stage_timings(gemini_web_tools)
+                first_err = str(exc).splitlines()[0][:120] if str(exc) else ""
+                suffix = f" timings={timings_str}" if timings_str else ""
+                note(f"failed {type(exc).__name__} {first_err}{suffix}")
                 raise
+            finally:
+                try:
+                    _CURRENT_BACKOFF_BOX.reset(box_tok)
+                except ValueError:
+                    pass
+            timings_str = _format_stage_timings(gemini_web_tools)
+            if timings_str:
+                note(f"stage_timings timings={timings_str}")
             note("Task verified, received " + reply)
             raw_dir = report_dir / "raw_replies"
             parse_meta: dict[str, Any] = {}

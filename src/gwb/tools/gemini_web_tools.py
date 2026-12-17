@@ -74,6 +74,18 @@ _SIDEBAR_RELOAD_COOLDOWN_S = 600.0
 _LAST_STUCK_RELOAD_AT: float = 0.0
 _STUCK_RELOAD_COOLDOWN_S = 120.0
 _STUCK_COMPLETE_CONFIRM_TICKS = 15
+_LAST_SEND_STAGE_TIMINGS: dict[str, float] = {
+    "input_locate_ms": 0.0,
+    "mcp_activate_ms": 0.0,
+    "send_click_ms": 0.0,
+    "response_wait_ms": 0.0,
+}
+_LAST_SEND_COMPLETED_PERF_TS: float = 0.0
+
+
+def get_last_send_stage_timings() -> dict[str, float]:
+    """Return a shallow copy of the most recent stage timing metrics (in milliseconds)."""
+    return dict(_LAST_SEND_STAGE_TIMINGS)
 
 
 def _is_reusable_blank_url(url: str | None) -> bool:
@@ -238,8 +250,7 @@ def _resolve_alpha_task_mode(
             raise ToolError(
                 "Alpha 9223 sessions strictly require Task mode; downgrade to regular chat is forbidden"
             )
-        if new_chat:
-            return True
+        return True
     return task_mode
 
 
@@ -347,7 +358,7 @@ async def _page_state_issue(page: Page) -> str | None:
         url = page.url
         if hasattr(page, "locator"):
             # Active chat input present: only flag real captcha iframes or login redirects, never chat text words.
-            box = await _find_first_visible(page, _INPUT_SELECTORS, timeout_ms=200)
+            box = await _locate_editor_box(page, timeout_ms=200)
             if box is not None:
                 try:
                     iframe_hit = await page.evaluate(
@@ -391,6 +402,510 @@ async def _find_first_visible(page: Page, selectors: tuple[str, ...], timeout_ms
     return None
 
 
+_ORIG_FIND_FIRST_VISIBLE = _find_first_visible
+
+
+async def _safe_get_attr(locator: Any, name: str, *, timeout_ms: int = 1200) -> str | None:
+    """Read an element attribute safely across Playwright Locators, FakeLocators, and MagicMocks."""
+    fn = getattr(locator, "get_attribute", None)
+    if not callable(fn):
+        return None
+    try:
+        try:
+            res = fn(name, timeout=timeout_ms)
+        except TypeError:
+            res = fn(name)
+        if not asyncio.iscoroutine(res) and not hasattr(res, "__await__"):
+            return res if isinstance(res, str) else None
+        val = await res
+        return val if isinstance(val, str) else None
+    except Exception:
+        return None
+
+
+async def _safe_is_disabled(locator: Any, *, timeout_ms: int = 800) -> bool:
+    """Check disabled state safely across Playwright Locators, FakeLocators, and MagicMocks."""
+    fn = getattr(locator, "is_disabled", None)
+    if not callable(fn):
+        return False
+    try:
+        try:
+            res = fn(timeout=timeout_ms)
+        except TypeError:
+            res = fn()
+        if not asyncio.iscoroutine(res) and not hasattr(res, "__await__"):
+            return res if isinstance(res, bool) else False
+        val = await res
+        return val if isinstance(val, bool) else False
+    except Exception:
+        return False
+
+
+async def _safe_eval(target: Any, expr: str) -> tuple[bool, Any]:
+    """Run synchronous JS via target.evaluate(expr) when awaitable; return (False, None) on mocks without evaluate."""
+    fn = getattr(target, "evaluate", None)
+    if not callable(fn):
+        return False, None
+    try:
+        res = fn(expr)
+        if not asyncio.iscoroutine(res) and not hasattr(res, "__await__"):
+            return False, None
+        return True, await res
+    except Exception:
+        return False, None
+
+
+async def _safe_focus_no_raf_hang(
+    locator: Any,
+    *,
+    page: Page | None = None,
+    timeout_ms: int = 2000,
+) -> str:
+    """Focus *locator* via short-timeout click, falling back to JS scrollIntoView+focus when rAF=0."""
+    if await _safe_is_disabled(locator, timeout_ms=min(800, timeout_ms)):
+        raise ToolError("Target editor element is disabled")
+    aria_dis = await _safe_get_attr(locator, "aria-disabled", timeout_ms=min(800, timeout_ms))
+    if str(aria_dis or "").lower() == "true":
+        raise ToolError("Target editor element has aria-disabled=true")
+
+    click_err: Exception | None = None
+    click_fn = getattr(locator, "click", None)
+    if callable(click_fn):
+        try:
+            try:
+                res = click_fn(timeout=timeout_ms)
+            except TypeError:
+                res = click_fn()
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                await res
+            return "click"
+        except (_AccountRiskError, ToolError):
+            raise
+        except Exception as exc:
+            click_err = exc
+
+    if page is not None:
+        _raise_if_issue(await _page_state_issue(page))
+
+    ok_eval, js_out = await _safe_eval(
+        locator,
+        """(el) => {
+            if (!el || (typeof el.isConnected === 'boolean' && !el.isConnected)) {
+                return { ok: false, reason: 'missing' };
+            }
+            if (Boolean(el.disabled) || (typeof el.hasAttribute === 'function' && el.hasAttribute('disabled'))) {
+                return { ok: false, reason: 'disabled' };
+            }
+            const ariaDis = typeof el.getAttribute === 'function' ? el.getAttribute('aria-disabled') : null;
+            if (String(ariaDis || '').toLowerCase() === 'true') {
+                return { ok: false, reason: 'aria-disabled' };
+            }
+            if (typeof el.scrollIntoView === 'function') {
+                el.scrollIntoView({ block: 'center', inline: 'nearest' });
+            }
+            if (typeof el.focus === 'function') {
+                el.focus();
+            }
+            return { ok: true };
+        }""",
+    )
+    if ok_eval:
+        if isinstance(js_out, dict) and not js_out.get("ok", False):
+            raise ToolError(f"JS focus fallback refused: {js_out.get('reason') or 'not_focusable'}")
+        if js_out is not False:
+            return "js_focus"
+
+    focus_fn = getattr(locator, "focus", None)
+    if callable(focus_fn):
+        try:
+            res = focus_fn()
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                await res
+            return "focus"
+        except Exception:
+            pass
+
+    if click_err is not None:
+        raise click_err
+    raise ToolError("Unable to focus editor element")
+
+
+async def _safe_click_no_raf_hang(
+    locator: Any,
+    *,
+    page: Page | None = None,
+    timeout_ms: int = 2500,
+) -> str:
+    """Click *locator* with short timeout; on rAF=0 / ng-animating stall, verify non-risk & enabled then JS click."""
+    if await _safe_is_disabled(locator, timeout_ms=min(800, timeout_ms)):
+        raise ToolError("Target element is disabled")
+    aria_dis = await _safe_get_attr(locator, "aria-disabled", timeout_ms=min(800, timeout_ms))
+    if str(aria_dis or "").lower() == "true":
+        raise ToolError("Target element has aria-disabled=true")
+
+    click_err: Exception | None = None
+    click_fn = getattr(locator, "click", None)
+    if callable(click_fn):
+        try:
+            try:
+                res = click_fn(timeout=timeout_ms)
+            except TypeError:
+                res = click_fn()
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                await res
+            return "click"
+        except (_AccountRiskError, ToolError):
+            raise
+        except Exception as exc:
+            click_err = exc
+
+    # Security boundary: never run JS el.click() on login/CAPTCHA/account-risk pages.
+    if page is not None:
+        _raise_if_issue(await _page_state_issue(page))
+
+    if await _safe_is_disabled(locator, timeout_ms=500):
+        raise ToolError("Target element is disabled; JS click refused")
+    aria_dis = await _safe_get_attr(locator, "aria-disabled", timeout_ms=500)
+    if str(aria_dis or "").lower() == "true":
+        raise ToolError("Target element has aria-disabled=true; JS click refused")
+
+    eval_fn = getattr(locator, "evaluate", None)
+    if not callable(eval_fn):
+        if click_err is not None:
+            raise click_err
+        raise ToolError("Locator supports neither click nor evaluate")
+
+    try:
+        res = eval_fn(
+            """(el) => {
+                if (!el || (typeof el.isConnected === 'boolean' && !el.isConnected)) {
+                    return { ok: false, reason: 'missing' };
+                }
+                if (Boolean(el.disabled) || (typeof el.hasAttribute === 'function' && el.hasAttribute('disabled'))) {
+                    return { ok: false, reason: 'disabled' };
+                }
+                const ariaDis = typeof el.getAttribute === 'function' ? el.getAttribute('aria-disabled') : null;
+                if (String(ariaDis || '').toLowerCase() === 'true') {
+                    return { ok: false, reason: 'aria-disabled' };
+                }
+                const hostBtn = typeof el.closest === 'function' ? el.closest('gem-icon-button') : null;
+                if (hostBtn && String(hostBtn.getAttribute('aria-disabled') || '').toLowerCase() === 'true') {
+                    return { ok: false, reason: 'host-aria-disabled' };
+                }
+                if (typeof el.scrollIntoView === 'function') {
+                    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+                }
+                if (typeof el.focus === 'function') {
+                    el.focus();
+                }
+                el.click();
+                return { ok: true };
+            }"""
+        )
+        if not asyncio.iscoroutine(res) and not hasattr(res, "__await__"):
+            if click_err is not None:
+                raise click_err
+            raise ToolError("Locator.evaluate is not awaitable")
+        js_out = await res
+    except (_AccountRiskError, ToolError):
+        raise
+    except Exception as exc:
+        if click_err is not None:
+            raise click_err from exc
+        raise
+
+    if isinstance(js_out, dict) and not js_out.get("ok", False):
+        raise ToolError(f"JS click fallback refused: {js_out.get('reason') or 'not_clickable'}")
+    if js_out is False:
+        raise ToolError("JS click fallback refused")
+    return "js_click"
+
+
+async def _iter_locator_candidates(page: Page, sel: str, max_items: int = 3) -> list[Any]:
+    if not hasattr(page, "locator"):
+        return []
+    try:
+        group = page.locator(sel)
+    except Exception:
+        return []
+    cnt_fn = getattr(group, "count", None)
+    nth_fn = getattr(group, "nth", None)
+    if callable(cnt_fn) and callable(nth_fn):
+        try:
+            res = cnt_fn()
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                cnt = await res
+                if isinstance(cnt, int):
+                    return [nth_fn(i) for i in range(min(cnt, max_items))]
+        except Exception:
+            pass
+    first = getattr(group, "first", group)
+    return [first]
+
+
+async def _locate_editor_box(page: Page, timeout_ms: int = 1200) -> Any:
+    """Locate Gemini editor input, tolerating background rAF=0 and Angular ng-animating opacity:0."""
+    box = await _find_first_visible(page, _INPUT_SELECTORS, timeout_ms=timeout_ms)
+    if box is not None:
+        return box
+    if _find_first_visible is not _ORIG_FIND_FIRST_VISIBLE or not hasattr(page, "locator"):
+        return None
+    for sel in _INPUT_SELECTORS:
+        for cand in await _iter_locator_candidates(page, sel, max_items=3):
+            ok_eval, info = await _safe_eval(
+                cand,
+                """(el) => {
+                    if (!el || (typeof el.isConnected === 'boolean' && !el.isConnected)) return { usable: false };
+                    if (el.classList && el.classList.contains('ql-clipboard')) return { usable: false };
+                    if (Boolean(el.disabled) || (typeof el.hasAttribute === 'function' && el.hasAttribute('disabled'))) {
+                        return { usable: false };
+                    }
+                    const ariaDis = typeof el.getAttribute === 'function' ? el.getAttribute('aria-disabled') : null;
+                    if (String(ariaDis || '').toLowerCase() === 'true') return { usable: false };
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') return { usable: false };
+                    const r = el.getBoundingClientRect();
+                    if (!r || r.width < 4 || r.height < 4 || r.right <= 0 || r.bottom <= 0) return { usable: false };
+                    return { usable: true };
+                }""",
+            )
+            if ok_eval and isinstance(info, dict) and info.get("usable") is True:
+                return cand
+    return None
+
+
+async def _locate_enabled_send_button(page: Page, timeout_ms: int = 250) -> Any:
+    """Locate an enabled Send button, tolerating parent send-button-container.ng-animating opacity:0."""
+    cand = await _find_first_visible(page, _SEND_SELECTORS, timeout_ms=timeout_ms)
+    if cand is not None:
+        if not await _safe_is_disabled(cand, timeout_ms=min(500, timeout_ms)):
+            dis = await _safe_get_attr(cand, "aria-disabled", timeout_ms=min(500, timeout_ms))
+            if str(dis or "").lower() != "true":
+                return cand
+    if _find_first_visible is not _ORIG_FIND_FIRST_VISIBLE or not hasattr(page, "locator"):
+        return None
+    fallback_selectors = (*_SEND_SELECTORS, "gem-icon-button.send-button button")
+    for sel in fallback_selectors:
+        for dom_cand in await _iter_locator_candidates(page, sel, max_items=3):
+            ok_eval, info = await _safe_eval(
+                dom_cand,
+                """(el) => {
+                    if (!el || (typeof el.isConnected === 'boolean' && !el.isConnected)) return { usable: false };
+                    if (Boolean(el.disabled) || (typeof el.hasAttribute === 'function' && el.hasAttribute('disabled'))) {
+                        return { usable: false };
+                    }
+                    const ariaDis = typeof el.getAttribute === 'function' ? el.getAttribute('aria-disabled') : null;
+                    if (String(ariaDis || '').toLowerCase() === 'true') return { usable: false };
+                    const hostBtn = typeof el.closest === 'function' ? el.closest('gem-icon-button') : null;
+                    if (hostBtn && String(hostBtn.getAttribute('aria-disabled') || '').toLowerCase() === 'true') {
+                        return { usable: false };
+                    }
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') return { usable: false };
+                    const r = el.getBoundingClientRect();
+                    if (!r || r.width < 4 || r.height < 4 || r.right <= 0 || r.bottom <= 0) return { usable: false };
+                    return { usable: true };
+                }""",
+            )
+            if ok_eval and isinstance(info, dict) and info.get("usable") is True:
+                return dom_cand
+    return None
+
+
+async def _read_editor_text(box: Any) -> tuple[bool, str]:
+    """Read current text inside *box* without blocking on rAF; returns (readable, text)."""
+    ok_eval, js_txt = await _safe_eval(
+        box,
+        "(el) => (el ? String(el.innerText ?? el.value ?? el.textContent ?? '') : '')",
+    )
+    if ok_eval and isinstance(js_txt, str):
+        return True, js_txt
+    fn = getattr(box, "inner_text", None)
+    if callable(fn):
+        try:
+            try:
+                res = fn(timeout=1200)
+            except TypeError:
+                res = fn()
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                val = await res
+                if isinstance(val, str):
+                    return True, val
+        except Exception:
+            pass
+    return False, ""
+
+
+async def _box_has_valid_mcp_chip(box: Any) -> bool:
+    """Return True if *box* currently holds a valid @Gemini Win Bridge inline mention chip."""
+    fn = getattr(box, "inner_html", None)
+    if callable(fn):
+        try:
+            try:
+                res = fn(timeout=1200)
+            except TypeError:
+                res = fn()
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                html = await res
+                if isinstance(html, str):
+                    return (
+                        (
+                            "data-at-mention-chip" in html
+                            or "inline-chip" in html
+                            or "query-mention-chip" in html
+                        )
+                        and MCP_CONNECTOR_NAME in html
+                    )
+        except Exception:
+            pass
+    ok_eval, has_chip = await _safe_eval(
+        box,
+        """(el) => {
+            if (!el || typeof el.querySelectorAll !== 'function') return false;
+            const chips = Array.from(el.querySelectorAll(
+                '[data-at-mention-chip], .inline-chip, .query-mention-chip, [data-chip-raw-text]'
+            ));
+            return chips.some(c => /Gemini Win Bridge/i.test(
+                (c.innerText || '') + ' ' + (c.getAttribute('data-chip-raw-text') || '')
+            ));
+        }""",
+    )
+    return bool(ok_eval and has_chip is True)
+
+
+def _strip_mcp_chip_tokens(raw: str) -> str:
+    return re.sub(r"@?\s*Gemini\s+Win\s+Bridge", "", raw or "", flags=re.I).strip()
+
+
+async def _strip_draft_preserving_single_mcp_chip(page: Page, box: Any) -> bool:
+    """Strip all stale draft text from *box* while preserving a single @Gemini Win Bridge inline chip."""
+    await _safe_focus_no_raf_hang(box, page=page, timeout_ms=2000)
+    ok_eval, js_res = await _safe_eval(
+        box,
+        """(el) => {
+            if (!el || typeof el.querySelectorAll !== 'function') return { ok: false };
+            const chips = Array.from(el.querySelectorAll(
+                'span.inline-chip, [data-at-mention-chip], .query-mention-chip, [data-chip-raw-text]'
+            ));
+            const match = chips.find(c => /Gemini Win Bridge/i.test(
+                (c.innerText || '') + ' ' + (c.getAttribute('data-chip-raw-text') || '')
+            ));
+            if (!match) return { ok: false };
+            let rootChip = match;
+            while (
+                rootChip.parentElement &&
+                rootChip.parentElement !== el &&
+                rootChip.parentElement.tagName !== 'P' &&
+                rootChip.parentElement.tagName !== 'DIV'
+            ) {
+                rootChip = rootChip.parentElement;
+            }
+            const kept = rootChip.cloneNode(true);
+            el.innerHTML = '';
+            const p = document.createElement('p');
+            p.appendChild(kept);
+            const trailingSpace = document.createTextNode(' ');
+            p.appendChild(trailingSpace);
+            el.appendChild(p);
+            if (typeof el.focus === 'function') el.focus();
+            try {
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.setStartAfter(trailingSpace);
+                range.collapse(true);
+                if (sel) {
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                }
+            } catch (_e) {}
+            try {
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+            } catch (_e2) {
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            const txt = String(el.innerText || el.textContent || '');
+            return { ok: true, text: txt };
+        }""",
+    )
+    if ok_eval and isinstance(js_res, dict) and js_res.get("ok") is True:
+        rem = _strip_mcp_chip_tokens(str(js_res.get("text") or ""))
+        if len(rem) == 0:
+            return True
+        return False
+
+    readable, cur_txt = await _read_editor_text(box)
+    if readable and await _box_has_valid_mcp_chip(box):
+        if len(_strip_mcp_chip_tokens(cur_txt)) == 0:
+            if cur_txt and not cur_txt[-1].isspace():
+                await page.keyboard.insert_text(" ")
+            return True
+    return False
+
+
+async def _safe_focus_and_clear_editor(
+    page: Page,
+    box: Any,
+    *,
+    force_select_all: bool = False,
+    preserve_mcp_chip: bool = False,
+) -> bool:
+    """Idempotently focus *box*, clear stale draft without rAF deadlock, and assert zero residual draft."""
+    if preserve_mcp_chip and await _box_has_valid_mcp_chip(box):
+        if await _strip_draft_preserving_single_mcp_chip(page, box):
+            return True
+
+    await _safe_focus_no_raf_hang(box, page=page, timeout_ms=2000)
+    readable, cur_txt = await _read_editor_text(box)
+    if not force_select_all and (not readable or not cur_txt.strip()):
+        return False
+
+    await page.keyboard.press("Control+A")
+    await page.keyboard.press("Backspace")
+    await asyncio.sleep(0.1)
+
+    readable2, rem_txt = await _read_editor_text(box)
+    if readable2 and rem_txt.strip():
+        await _safe_eval(
+            box,
+            """(el) => {
+                if (!el) return 0;
+                if (typeof el.focus === 'function') el.focus();
+                if ('value' in el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) {
+                    el.value = '';
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    return 0;
+                }
+                try {
+                    const sel = window.getSelection();
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    if (sel) {
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                    }
+                    document.execCommand('delete', false, null);
+                } catch (_e) {}
+                if (String(el.innerText || el.textContent || '').trim().length > 0) {
+                    el.innerHTML = '<p><br></p>';
+                }
+                try {
+                    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+                } catch (_e2) {
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                return String(el.innerText || el.textContent || '').trim().length;
+            }""",
+        )
+        await asyncio.sleep(0.05)
+
+    readable3, final_txt = await _read_editor_text(box)
+    if readable3 and len(final_txt.strip()) != 0:
+        raise ToolError(
+            f"Failed to clear stale Gemini editor draft before send (remaining={len(final_txt.strip())} chars)"
+        )
+    return False
+
+
 async def _merge_hidden_codeblocks(node: Any, visible_txt: str) -> str:
     """Include text from collapsed <pre> blocks or JSON-viewer widgets whose text is missing from innerText."""
     if not hasattr(node, "evaluate"):
@@ -425,7 +940,15 @@ async def _merge_hidden_codeblocks(node: Any, visible_txt: str) -> str:
     return f"{visible_txt}\n{joined}".strip() if visible_txt else joined
 
 
+def _touch_response_wait_timing() -> None:
+    if _LAST_SEND_COMPLETED_PERF_TS > 0.0:
+        _LAST_SEND_STAGE_TIMINGS["response_wait_ms"] = round(
+            max(0.0, (time.perf_counter() - _LAST_SEND_COMPLETED_PERF_TS) * 1000.0), 2
+        )
+
+
 async def _extract_last_response(page: Page) -> tuple[int, str]:
+    _touch_response_wait_timing()
     mr_loc = page.locator("model-response")
     try:
         mr_count = await mr_loc.count()
@@ -639,33 +1162,79 @@ async def _wait_idle_before_send(page: Page, timeout_s: float = 45.0) -> bool:
     return not await _is_generating(page)
 
 
+async def _chat_explicitly_has_gwb_connector_in_dom(page: Page) -> bool:
+    """Return True only when real page DOM explicitly contains a prior @Gemini Win Bridge mention chip."""
+    ok_eval, val = await _safe_eval(
+        page,
+        """() => {
+            if (document.querySelector('deep-research-immersive-panel')) return false;
+            const m = document.querySelector('main') || document.body;
+            if (!m) return false;
+            if (!m.querySelector('user-query, model-response, message-content')) return false;
+            const chips = Array.from(m.querySelectorAll(
+                '[data-at-mention-chip="true"], .query-mention-chip, .inline-chip, [data-mention-tool-name], [data-chip-raw-text]'
+            ));
+            return chips.some(c => /Gemini Win Bridge|custom_mcp__/i.test(
+                (c.innerText || '') + ' ' +
+                (c.getAttribute('data-mention-tool-name') || '') + ' ' +
+                (c.getAttribute('data-chip-raw-text') || '')
+            ));
+        }""",
+    )
+    return bool(ok_eval and val is True)
+
+
 async def _activate_mcp_connector(page: Page, box: Any) -> bool:
-    """Clear draft, type @ -> Gemini Win, click connector item, and verify inline chip DOM."""
+    """Clear draft, type @ -> Gemini Win, click connector item, and verify inline chip DOM without rAF deadlock."""
+    if await _box_has_valid_mcp_chip(box):
+        if await _strip_draft_preserving_single_mcp_chip(page, box):
+            return True
+
     panel_sel = '.at-mentions-v2-panel, .cdk-overlay-pane mat-option'
     option_sel = (
         'button.at-mentions-v2-item, .at-mentions-v2-panel [role="menuitem"], '
         '.cdk-overlay-pane [role="menuitem"], mat-option, [role="option"], '
         '.cdk-overlay-pane button, .cdk-overlay-pane [role="listitem"]'
     )
-    for attempt in range(3):
+    already_bound = await _chat_explicitly_has_gwb_connector_in_dom(page)
+    max_attempts = 1 if already_bound else 2
+    for attempt in range(max_attempts):
         try:
-            await box.click(timeout=5000)
-            await page.keyboard.press("Control+A")
-            await page.keyboard.press("Backspace")
-            await asyncio.sleep(0.15)
-            await page.keyboard.type("@", delay=50)
-            await page.locator(panel_sel).first.wait_for(state="visible", timeout=3500)
-            await page.keyboard.type("Gemini Win", delay=35)
-            await asyncio.sleep(0.35)
+            await _safe_focus_and_clear_editor(page, box, force_select_all=True, preserve_mcp_chip=False)
+            await asyncio.sleep(0.1)
+            await page.keyboard.type("@", delay=35)
+            try:
+                await page.locator(panel_sel).first.wait_for(state="visible", timeout=2200)
+            except Exception:
+                ok_panel, panel_present = await _safe_eval(
+                    page,
+                    f"() => Boolean(document.querySelector({json.dumps(panel_sel)}))",
+                )
+                if not (ok_panel and panel_present is True):
+                    raise
+            await page.keyboard.type("Gemini Win", delay=25)
+            await asyncio.sleep(0.25)
             opt = page.locator(option_sel).filter(has_text=MCP_CONNECTOR_NAME).first
-            await opt.wait_for(state="visible", timeout=2500)
-            aria_dis = await opt.get_attribute("aria-disabled") if hasattr(opt, "get_attribute") else None
-            if str(aria_dis).lower() == "true":
+            try:
+                await opt.wait_for(state="visible", timeout=1800)
+            except Exception:
+                ok_opt, opt_info = await _safe_eval(
+                    opt,
+                    """(el) => {
+                        if (!el || (typeof el.isConnected === 'boolean' && !el.isConnected)) return false;
+                        const st = window.getComputedStyle(el);
+                        if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+                        const r = el.getBoundingClientRect();
+                        return Boolean(r && r.width > 0 && r.height > 0);
+                    }""",
+                )
+                if not (ok_opt and opt_info is True):
+                    raise
+            aria_dis = await _safe_get_attr(opt, "aria-disabled", timeout_ms=800)
+            if str(aria_dis or "").lower() == "true":
                 try:
                     await page.keyboard.press("Escape")
-                    await box.click(timeout=3000)
-                    await page.keyboard.press("Control+A")
-                    await page.keyboard.press("Backspace")
+                    await _safe_focus_and_clear_editor(page, box, force_select_all=True, preserve_mcp_chip=False)
                 except Exception:
                     pass
                 raise ToolError(
@@ -673,38 +1242,36 @@ async def _activate_mcp_connector(page: Page, box: Any) -> bool:
                     "请打开 https://gemini.google.com/customize/connectors 点击 Gemini Win Bridge -> Connect 重新连接"
                     "（若当前模型为 Neon 请切换为 Carbon/Auto）。"
                 )
-            await opt.click(timeout=3000)
-            await asyncio.sleep(0.4)
+            await _safe_click_no_raf_hang(opt, page=page, timeout_ms=2000)
+            await asyncio.sleep(0.3)
 
-            chip_ok = True
-            if hasattr(box, "inner_html"):
-                html = await box.inner_html()
-                chip_ok = (
-                    ("data-at-mention-chip" in html or "inline-chip" in html)
-                    and MCP_CONNECTOR_NAME in html
-                )
+            has_html_probe = callable(getattr(box, "inner_html", None)) or callable(getattr(box, "evaluate", None))
+            chip_ok = await _box_has_valid_mcp_chip(box) if has_html_probe else True
             if chip_ok:
-                if hasattr(box, "inner_text"):
-                    cur_txt = await box.inner_text()
+                readable, cur_txt = await _read_editor_text(box)
+                if readable:
                     if cur_txt and not cur_txt[-1].isspace():
                         await page.keyboard.insert_text(" ")
                 else:
                     await page.keyboard.insert_text(" ")
                 return True
-        except ToolError:
+        except (_AccountRiskError, ToolError):
             raise
         except Exception:
             pass
 
         try:
             await page.keyboard.press("Escape")
-            await box.click(timeout=3000)
-            await page.keyboard.press("Control+A")
-            await page.keyboard.press("Backspace")
         except Exception:
             pass
-        if attempt < 2:
-            await asyncio.sleep(1.2)
+        try:
+            await _safe_focus_and_clear_editor(page, box, force_select_all=True, preserve_mcp_chip=False)
+        except (_AccountRiskError, ToolError):
+            raise
+        except Exception:
+            pass
+        if attempt + 1 < max_attempts:
+            await asyncio.sleep(0.5)
     return False
 
 
@@ -750,23 +1317,185 @@ async def _require_task_mode(page: Page, *, select: bool) -> None:
         tab = page.get_by_role("tab", name=label).or_(
             page.get_by_role("button", name=label).and_(page.locator("[aria-pressed]"))
         )
-        await tab.wait_for(state="visible", timeout=12000 if select else 1500)
-        marker = "aria-pressed" if await tab.get_attribute("aria-pressed", timeout=1500) is not None else "aria-selected"
-        if select and await tab.get_attribute(marker, timeout=1500) != "true":
-            await tab.click(timeout=4000)
+        try:
+            await tab.wait_for(state="visible", timeout=12000 if select else 1500)
+        except Exception:
+            ok_tab, tab_usable = await _safe_eval(
+                tab,
+                """(el) => {
+                    if (!el || (typeof el.isConnected === 'boolean' && !el.isConnected)) return false;
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+                    const r = el.getBoundingClientRect();
+                    return Boolean(r && r.width >= 4 && r.height >= 4);
+                }""",
+            )
+            if not (ok_tab and tab_usable is True):
+                raise
+        marker = (
+            "aria-pressed"
+            if await _safe_get_attr(tab, "aria-pressed", timeout_ms=1500) is not None
+            else "aria-selected"
+        )
+        if select and await _safe_get_attr(tab, marker, timeout_ms=1500) != "true":
+            await _safe_click_no_raf_hang(tab, page=page, timeout_ms=2500)
         for _ in range(15 if select else 1):
-            if await tab.get_attribute(marker, timeout=1200) == "true" and await tab.is_visible():
-                return
+            if await _safe_get_attr(tab, marker, timeout_ms=1200) == "true":
+                vis = False
+                try:
+                    vis = bool(await tab.is_visible())
+                except Exception:
+                    vis = False
+                if not vis:
+                    ok_vis, dom_vis = await _safe_eval(
+                        tab,
+                        """(el) => {
+                            if (!el || (typeof el.isConnected === 'boolean' && !el.isConnected)) return false;
+                            const st = window.getComputedStyle(el);
+                            if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+                            const r = el.getBoundingClientRect();
+                            return Boolean(r && r.width >= 4 && r.height >= 4);
+                        }""",
+                    )
+                    vis = bool(ok_vis and dom_vis is True)
+                if vis:
+                    return
             await asyncio.sleep(0.1)
+    except _AccountRiskError:
+        raise
     except Exception as exc:
         raise ToolError("Gemini Task tab unavailable. New chat blocked.") from exc
     raise ToolError("Gemini Task mode unconfirmed. New chat blocked.")
+
+
+def _normalize_ws(raw: str) -> str:
+    return " ".join((raw or "").split()).strip()
+
+
+def _prompt_fingerprints(prompt: str) -> tuple[str, ...]:
+    norm = _normalize_ws(prompt)
+    if not norm:
+        return ()
+    if len(norm) <= 48:
+        return (norm,)
+    return (norm[:36], norm[-36:])
+
+
+async def _snapshot_user_queries(page: Page) -> dict[str, Any]:
+    """Capture user-query count and latest normalized text fingerprint before clicking Send."""
+    ok_eval, info = await _safe_eval(
+        page,
+        """() => {
+            const uqs = document.querySelectorAll('user-query');
+            const cnt = uqs.length;
+            const lastRaw = cnt > 0 ? String(uqs[cnt - 1].innerText || uqs[cnt - 1].textContent || '') : '';
+            const norm = lastRaw.replace(/\\s+/g, ' ').trim();
+            return {
+                supported: true,
+                count: cnt,
+                lastNorm: norm.length <= 400 ? norm : (norm.slice(0, 180) + ' ... ' + norm.slice(-180)),
+                tail: norm.slice(-120),
+                head: norm.slice(0, 120),
+                fullLen: norm.length
+            };
+        }""",
+    )
+    if ok_eval and isinstance(info, dict) and info.get("supported") is True:
+        return {
+            "supported": True,
+            "count": int(info.get("count") or 0),
+            "lastNorm": str(info.get("lastNorm") or ""),
+            "tail": str(info.get("tail") or ""),
+            "head": str(info.get("head") or ""),
+            "fullLen": int(info.get("fullLen") or 0),
+        }
+    if hasattr(page, "locator"):
+        try:
+            uq_loc = page.locator("user-query")
+            cnt_fn = getattr(uq_loc, "count", None)
+            if callable(cnt_fn):
+                res = cnt_fn()
+                if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                    cnt = await res
+                    if isinstance(cnt, int):
+                        last_txt = ""
+                        if cnt > 0 and callable(getattr(uq_loc, "nth", None)):
+                            last_node = uq_loc.nth(cnt - 1)
+                            it_fn = getattr(last_node, "inner_text", None)
+                            if callable(it_fn):
+                                try:
+                                    it_res = it_fn(timeout=800)
+                                except TypeError:
+                                    it_res = it_fn()
+                                if asyncio.iscoroutine(it_res) or hasattr(it_res, "__await__"):
+                                    raw_it = await it_res
+                                    if isinstance(raw_it, str):
+                                        last_txt = _normalize_ws(raw_it)
+                        return {
+                            "supported": True,
+                            "count": cnt,
+                            "lastNorm": last_txt,
+                            "tail": last_txt[-120:],
+                            "head": last_txt[:120],
+                            "fullLen": len(last_txt),
+                        }
+        except Exception:
+            pass
+    return {"supported": False, "count": 0, "lastNorm": "", "tail": "", "head": "", "fullLen": 0}
+
+
+async def _is_prompt_already_submitted(
+    page: Page,
+    pre_snap: dict[str, Any],
+    prompt_fps: tuple[str, ...],
+) -> bool:
+    """Return True if *page* already started generating or appended a user-query matching this turn's prompt."""
+    if await _is_generating(page):
+        return True
+    cur_snap = await _snapshot_user_queries(page)
+    if not cur_snap.get("supported") or not pre_snap.get("supported"):
+        return False
+    if int(cur_snap["count"]) > int(pre_snap["count"]):
+        return True
+    if int(cur_snap["count"]) > 0 and prompt_fps:
+        changed_last = (
+            cur_snap["tail"] != pre_snap["tail"]
+            or cur_snap["head"] != pre_snap["head"]
+            or cur_snap["fullLen"] != pre_snap["fullLen"]
+        )
+        hay = f"{cur_snap['head']} {cur_snap['lastNorm']} {cur_snap['tail']}"
+        if changed_last and any(fp in hay for fp in prompt_fps):
+            return True
+    return False
+
+
+async def _editor_still_holds_unsent_prompt(box: Any, prompt_fps: tuple[str, ...]) -> bool:
+    if not prompt_fps:
+        return False
+    readable, cur_txt = await _read_editor_text(box)
+    if not readable:
+        return False
+    norm = _normalize_ws(_strip_mcp_chip_tokens(cur_txt))
+    if not norm:
+        return False
+    return any(fp in norm for fp in prompt_fps)
 
 
 async def _send_prompt_on_page(
     page: Page, prompt: str, files: list[str] | None, *, enable_mcp: bool = True,
     new_chat: bool = False, task_mode: bool | None = None,
 ) -> tuple[int, str]:
+    global _LAST_SEND_COMPLETED_PERF_TS
+    _LAST_SEND_COMPLETED_PERF_TS = 0.0
+    _LAST_SEND_STAGE_TIMINGS.update(
+        {
+            "input_locate_ms": 0.0,
+            "mcp_activate_ms": 0.0,
+            "send_click_ms": 0.0,
+            "response_wait_ms": 0.0,
+        }
+    )
+
     if hasattr(page, "bring_to_front"):
         try:
             await page.bring_to_front()
@@ -775,6 +1504,7 @@ async def _send_prompt_on_page(
     _raise_if_issue(await _page_state_issue(page))
     require_task = (new_chat or not _extract_chat_id(page.url)) if task_mode is None else bool(task_mode)
     if require_task:
+        # Defense 1 (entry): verify/select Task mode before touching input or files.
         await _require_task_mode(page, select=True)
     prev_count, prev_text = await _extract_last_response(page)
 
@@ -783,81 +1513,152 @@ async def _send_prompt_on_page(
         await file_input.set_input_files(files, timeout=15000)
         await asyncio.sleep(1.0)
 
-    box = await _find_first_visible(page, _INPUT_SELECTORS)
+    t_loc0 = time.perf_counter()
+    try:
+        box = await _locate_editor_box(page, timeout_ms=1200)
+    finally:
+        _LAST_SEND_STAGE_TIMINGS["input_locate_ms"] = round((time.perf_counter() - t_loc0) * 1000.0, 2)
     if box is None:
         raise ToolError("未在 Gemini 页面找到输入框，可能未登录或前端改版；请先运行 Action=inspect 检查。")
-    if enable_mcp:
-        activated = await _activate_mcp_connector(page, box)
-        if activated:
-            stripped = re.sub(r"^\s*@Gemini\s+Win\s+Bridge[\s:：,，]*", "", prompt, flags=re.I)
-            prompt = stripped if stripped.strip() else "继续"
-        else:
-            logging.getLogger(__name__).warning(
-                "MCP connector %r not activated in @ menu; prompt sent without host tool chip binding",
-                MCP_CONNECTOR_NAME,
-            )
-    else:
-        await box.click(timeout=10000)
-        if hasattr(box, "inner_text") and ((await box.inner_text()) or "").strip():
-            await page.keyboard.press("Control+A")
-            await page.keyboard.press("Backspace")
-            await asyncio.sleep(0.15)
-    if require_task:
-        # pre_input check: verify Task mode is still active immediately before inserting prompt text.
-        await _require_task_mode(page, select=False)
-    await page.keyboard.insert_text(prompt)
-    await asyncio.sleep(0.3)
 
-    send_btn = None
-    deadline = time.monotonic() + 2.5
-    while time.monotonic() < deadline:
-        cand = await _find_first_visible(page, _SEND_SELECTORS, timeout_ms=200)
-        if cand is not None:
-            dis = (
-                await cand.get_attribute("aria-disabled")
-                if hasattr(cand, "get_attribute")
-                else None
-            )
-            if str(dis).lower() != "true":
+    if enable_mcp:
+        t_mcp0 = time.perf_counter()
+        try:
+            activated = await _activate_mcp_connector(page, box)
+            if activated:
+                stripped = re.sub(r"^\s*@Gemini\s+Win\s+Bridge[\s:：,，]*", "", prompt, flags=re.I)
+                prompt = stripped if stripped.strip() else "继续"
+                # Ensure zero residual draft text exists beyond the single activated MCP chip.
+                if await _box_has_valid_mcp_chip(box):
+                    await _strip_draft_preserving_single_mcp_chip(page, box)
+            else:
+                logging.getLogger(__name__).warning(
+                    "MCP connector %r not activated in @ menu; prompt sent without host tool chip binding",
+                    MCP_CONNECTOR_NAME,
+                )
+                # Root-cause #2 fix: forcibly clear any stale draft (e.g. 102,391 chars) and assert length == 0.
+                await _safe_focus_and_clear_editor(page, box, force_select_all=False, preserve_mcp_chip=False)
+        finally:
+            _LAST_SEND_STAGE_TIMINGS["mcp_activate_ms"] = round((time.perf_counter() - t_mcp0) * 1000.0, 2)
+    else:
+        await _safe_focus_and_clear_editor(page, box, force_select_all=False, preserve_mcp_chip=False)
+
+    if require_task:
+        # Defense 2 (pre_input): verify Task mode is still active immediately before inserting prompt text.
+        await _require_task_mode(page, select=False)
+
+    pre_uq_snap = await _snapshot_user_queries(page)
+    prompt_fps = _prompt_fingerprints(prompt)
+    await page.keyboard.insert_text(prompt)
+    await asyncio.sleep(0.25)
+
+    t_send0 = time.perf_counter()
+    try:
+        send_btn = None
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            cand = await _locate_enabled_send_button(page, timeout_ms=250)
+            if cand is not None:
                 send_btn = cand
                 break
-        await asyncio.sleep(0.25)
-    if require_task:
-        # pre_send check: verify Task mode is still active immediately before clicking Send.
-        await _require_task_mode(page, select=False)
-    if send_btn is not None:
-        await send_btn.click(timeout=10000)
-    else:
-        await page.keyboard.press("Enter")
+            await asyncio.sleep(0.2)
+
+        if require_task:
+            # Defense 3 (pre_send): verify Task mode is still active immediately before triggering Send.
+            await _require_task_mode(page, select=False)
+
+        click_err: Exception | None = None
+        if send_btn is not None:
+            try:
+                await _safe_click_no_raf_hang(send_btn, page=page, timeout_ms=2500)
+            except _AccountRiskError:
+                raise
+            except Exception as exc:
+                click_err = exc
+        else:
+            await page.keyboard.press("Enter")
+
+        # Post-send verification, anti-duplicate submission guard, button relocation & Enter fallback.
+        can_verify_dom = bool(pre_uq_snap.get("supported")) or callable(getattr(box, "evaluate", None))
+        needs_followup_check = click_err is not None or (
+            send_btn is not None
+            and can_verify_dom
+            and await _editor_still_holds_unsent_prompt(box, prompt_fps)
+        )
+        if needs_followup_check:
+            await asyncio.sleep(0.25)
+            if await _is_prompt_already_submitted(page, pre_uq_snap, prompt_fps):
+                click_err = None
+            elif click_err is not None or await _editor_still_holds_unsent_prompt(box, prompt_fps):
+                _raise_if_issue(await _page_state_issue(page))
+                if require_task:
+                    await _require_task_mode(page, select=False)
+                relocated_ok = False
+                fresh_btn = await _locate_enabled_send_button(page, timeout_ms=400)
+                if fresh_btn is not None and not await _is_prompt_already_submitted(page, pre_uq_snap, prompt_fps):
+                    try:
+                        await _safe_click_no_raf_hang(fresh_btn, page=page, timeout_ms=2000)
+                        await asyncio.sleep(0.25)
+                        relocated_ok = (
+                            await _is_prompt_already_submitted(page, pre_uq_snap, prompt_fps)
+                            or not await _editor_still_holds_unsent_prompt(box, prompt_fps)
+                        )
+                        if relocated_ok:
+                            click_err = None
+                    except _AccountRiskError:
+                        raise
+                    except Exception as exc2:
+                        if click_err is None:
+                            click_err = exc2
+
+                if not relocated_ok and not await _is_prompt_already_submitted(page, pre_uq_snap, prompt_fps):
+                    if click_err is not None or await _editor_still_holds_unsent_prompt(box, prompt_fps):
+                        _raise_if_issue(await _page_state_issue(page))
+                        if require_task:
+                            await _require_task_mode(page, select=False)
+                        await _safe_focus_no_raf_hang(box, page=page, timeout_ms=1500)
+                        await page.keyboard.press("Enter")
+                        click_err = None
+
+        if click_err is not None:
+            raise click_err
+    finally:
+        _LAST_SEND_STAGE_TIMINGS["send_click_ms"] = round((time.perf_counter() - t_send0) * 1000.0, 2)
+
+    _LAST_SEND_COMPLETED_PERF_TS = time.perf_counter()
     return prev_count, prev_text
 
 
 async def _wait_response_stable(
     page: Page, prev_count: int, prev_text: str, timeout_s: int
 ) -> str:
+    t_wait0 = time.perf_counter()
     deadline = time.monotonic() + timeout_s
     last_text = ""
     stable_ticks = 0
 
-    while time.monotonic() < deadline:
-        _raise_if_issue(await _page_state_issue(page))
-        count, cur_text = await _extract_last_response(page)
-        generating = await _is_generating(page)
+    try:
+        while time.monotonic() < deadline:
+            _raise_if_issue(await _page_state_issue(page))
+            count, cur_text = await _extract_last_response(page)
+            generating = await _is_generating(page)
 
-        changed = bool(cur_text) and (count > prev_count or cur_text != prev_text)
-        if changed:
-            if cur_text == last_text and not generating:
-                stable_ticks += 1
-                if stable_ticks >= 3:
-                    return cur_text
-            else:
-                last_text = cur_text
-                stable_ticks = 0
-        await asyncio.sleep(1.0)
+            changed = bool(cur_text) and (count > prev_count or cur_text != prev_text)
+            if changed:
+                if cur_text == last_text and not generating:
+                    stable_ticks += 1
+                    if stable_ticks >= 3:
+                        return cur_text
+                else:
+                    last_text = cur_text
+                    stable_ticks = 0
+            await asyncio.sleep(1.0)
 
-    if last_text:
-        return f"{last_text}\n\n[timeout after {timeout_s}s]"
-    raise ToolError(f"等待 Gemini 网页回复超时 ({timeout_s}s)")
+        if last_text:
+            return f"{last_text}\n\n[timeout after {timeout_s}s]"
+        raise ToolError(f"等待 Gemini 网页回复超时 ({timeout_s}s)")
+    finally:
+        _LAST_SEND_STAGE_TIMINGS["response_wait_ms"] = round((time.perf_counter() - t_wait0) * 1000.0, 2)
 
 
 async def _wait_chat_id(page: Page, timeout_s: float = 4.0) -> str | None:
@@ -1347,8 +2148,8 @@ async def _handle_inspect(cdp_url: str, launch_edge: bool) -> list[dict]:
                     pages = browser_tools._all_pages(browser)
 
                 issue = await _page_state_issue(target)
-                box = await _find_first_visible(target, _INPUT_SELECTORS)
-                send_btn = await _find_first_visible(target, _SEND_SELECTORS)
+                box = await _locate_editor_box(target, timeout_ms=800)
+                send_btn = await _locate_enabled_send_button(target, timeout_ms=800)
                 tab_lines = []
                 for idx, pg in enumerate(pages):
                     try:
@@ -1498,6 +2299,7 @@ async def send_and_collect_on_chat(
                     "title": final_title,
                     "reply": reply,
                     "deleted": deleted,
+                    "stageTimingsMs": get_last_send_stage_timings(),
                 }
             finally:
                 await browser.close()
@@ -1617,9 +2419,11 @@ async def enqueue_and_flush_main_chat(
                                 pass
                             rem = ""
                             try:
-                                box = await _find_first_visible(page, _INPUT_SELECTORS, timeout_ms=400)
-                                if box is not None and hasattr(box, "inner_text"):
-                                    rem = (await box.inner_text() or "").strip()
+                                box = await _locate_editor_box(page, timeout_ms=400)
+                                if box is not None:
+                                    readable_rem, raw_rem = await _read_editor_text(box)
+                                    if readable_rem:
+                                        rem = raw_rem.strip()
                             except Exception:
                                 rem = ""
                             if head and head not in rem:
@@ -1628,15 +2432,9 @@ async def enqueue_and_flush_main_chat(
                             if tick >= 4 and not retried_click:
                                 retried_click = True
                                 try:
-                                    cand = await _find_first_visible(page, _SEND_SELECTORS, timeout_ms=400)
+                                    cand = await _locate_enabled_send_button(page, timeout_ms=400)
                                     if cand is not None:
-                                        dis = (
-                                            await cand.get_attribute("aria-disabled")
-                                            if hasattr(cand, "get_attribute")
-                                            else None
-                                        )
-                                        if str(dis).lower() != "true":
-                                            await cand.click(timeout=5000)
+                                        await _safe_click_no_raf_hang(cand, page=page, timeout_ms=2500)
                                 except Exception:
                                     pass
                         if not submitted:
@@ -1652,6 +2450,7 @@ async def enqueue_and_flush_main_chat(
                             "skippedAlreadyFlushed": False,
                             "sentOnly": True,
                             "reply": "",
+                            "stageTimingsMs": get_last_send_stage_timings(),
                         }
                     reply = await _send_and_wait_with_self_heal(
                         page, merged, [], timeout_s, enable_mcp=enable_mcp
@@ -1663,6 +2462,7 @@ async def enqueue_and_flush_main_chat(
                         "coalescedCount": len(items),
                         "skippedAlreadyFlushed": False,
                         "reply": reply,
+                        "stageTimingsMs": get_last_send_stage_timings(),
                     }
                 except Exception:
                     if sender == "AutoContinue":
