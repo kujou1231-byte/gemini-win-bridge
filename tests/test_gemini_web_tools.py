@@ -1890,6 +1890,21 @@ async def test_extract_last_response_task_containers_and_no_stale_fallback():
     assert cnt4 == 1
     assert '{"region":"DEU","focus":"coverage"}' in txt4
 
+    # Case 5: JSON viewer <pre class="only-show-to-message-actions"> with 0x0 rect & model-thoughts shell not treated as still-thinking
+    class ViewerPage(FakeDOMPage):
+        async def evaluate(self, expr: str):
+            if "only-show-to-message-actions" in expr or "model-thoughts" in expr:
+                return False
+            return False
+
+    json_viewer_node = HiddenCodeNode("分析完成\n\nJSON", ['{\n  "region": "GBR",\n  "focus": "cost"\n}'])
+    viewer_mr = FakeNode(children={".markdown": [json_viewer_node]})
+    pg_viewer = ViewerPage({"model-response": [viewer_mr]})
+    cnt5, txt5 = await gemini_web_tools._extract_last_response(pg_viewer)
+    assert cnt5 == 1
+    assert '"region": "GBR"' in txt5
+    assert await gemini_web_tools._is_empty_response_still_thinking(pg_viewer) is False
+
 
 async def test_task_mode_flag_in_run_parallel_and_followup(ws, tmp_path, monkeypatch):
     disp = Dispatcher(_make_ctx(ws, tmp_path), HANDLERS)

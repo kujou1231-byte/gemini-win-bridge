@@ -299,7 +299,7 @@ async def _find_first_visible(page: Page, selectors: tuple[str, ...], timeout_ms
 
 
 async def _merge_hidden_codeblocks(node: Any, visible_txt: str) -> str:
-    """Include text from collapsed <pre> blocks hidden behind Task code toggles."""
+    """Include text from collapsed <pre> blocks or JSON-viewer widgets whose text is missing from innerText."""
     if not hasattr(node, "evaluate"):
         return visible_txt
     try:
@@ -307,17 +307,11 @@ async def _merge_hidden_codeblocks(node: Any, visible_txt: str) -> str:
             """(el) => {
                 const seen = new Set();
                 const out = [];
-                for (const pre of el.querySelectorAll('pre')) {
+                for (const pre of el.querySelectorAll('pre, code-block pre')) {
                     const t = (pre.textContent || '').trim();
                     if (!t || seen.has(t)) continue;
-                    const cs = window.getComputedStyle(pre);
-                    const hidden = (cs && (cs.display === 'none' || cs.visibility === 'hidden'))
-                        || Boolean(pre.closest('[hidden], [aria-hidden="true"]'))
-                        || (el.getClientRects().length > 0 && pre.getClientRects().length === 0);
-                    if (hidden) {
-                        seen.add(t);
-                        out.push(t);
-                    }
+                    seen.add(t);
+                    out.push(t);
                 }
                 return out;
             }"""
@@ -414,7 +408,7 @@ async def _is_empty_response_still_thinking(page: Page) -> bool:
                 const mrs = document.querySelectorAll('model-response');
                 if (!mrs.length) return true;
                 const last = mrs[mrs.length - 1];
-                const activeSel = 'mat-progress-spinner, thinking-dots-animation, .thinking-indicator, [aria-label*="Thinking"], [aria-label*="思考"], model-thoughts, [class*="thinking"], [class*="loading"], [class*="pending"]';
+                const activeSel = 'mat-progress-spinner, thinking-dots-animation, .thinking-indicator, [aria-label*="Thinking"], [aria-label*="思考"]';
                 for (const el of last.querySelectorAll(activeSel)) {
                     const r = el.getBoundingClientRect();
                     const st = window.getComputedStyle(el);
@@ -422,7 +416,8 @@ async def _is_empty_response_still_thinking(page: Page) -> bool:
                         return true;
                     }
                 }
-                return /thinking|正在深入思考|正在思考|思考中/i.test(last.innerText || '');
+                const txt = (last.innerText || '').trim();
+                return txt.length < 80 && /^(?:thinking|正在深入思考|正在思考|思考中)\\b/i.test(txt);
             }"""
         )
         return bool(val) if isinstance(val, bool) else True

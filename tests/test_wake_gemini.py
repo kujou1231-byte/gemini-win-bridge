@@ -96,6 +96,9 @@ def test_step2_remedy_jobs_validation_and_roundtrip():
             {"alpha_id": "alpha_auto"},
             {"alpha_id": "alpha_step2", "mode": "step2"},
             {"alpha_id": "alpha_ablate", "mode": "ablate"},
+            {"alpha_id": "alpha_decay", "mode": "scan_decay"},
+            {"alpha_id": "alpha_neut", "mode": "scan_neut"},
+            {"alpha_id": "alpha_step3", "mode": "step3"},
             {"alpha_id": "alpha_cross", "mode": "cross_universe"},
             {"alpha_id": "alpha_explicit_auto", "mode": "auto"},
         ],
@@ -359,6 +362,7 @@ async def test_run_wake_job_persists_distilled_learnings_and_preserves_new_keys(
         "region": "DEU",
         "universe": "TOP500",
         "focus": "coverage",
+        "kb_sync_requested": True,
         "step1_enum_jobs": [
             {"region": "DEU", "universe": "TOP500", "dataset": "analyst7", "limit": 24, "probe_mode": True}
         ],

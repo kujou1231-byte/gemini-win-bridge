@@ -64,13 +64,14 @@ _ALPHA_ALLOWED_KEYS = frozenset(
         "step1_enum_jobs",
         "step2_remedy_jobs",
         "distilled_learnings",
+        "kb_sync_requested",
     }
 )
 _STEP1_ENUM_ALLOWED_KEYS = frozenset(
     {"region", "universe", "dataset", "limit", "neutralization", "probe_mode", "quick_mode"}
 )
 _STEP2_REMEDY_ALLOWED_KEYS = frozenset({"alpha_id", "mode"})
-_STEP2_REMEDY_MODES = frozenset({"auto", "step2", "ablate", "cross_universe"})
+_STEP2_REMEDY_MODES = frozenset({"auto", "step2", "ablate", "scan_decay", "scan_neut", "step3", "cross_universe"})
 _DISTILLED_LEARNING_ALLOWED_KEYS = frozenset(
     {"scope", "region", "dataset", "pattern_type", "kind", "summary", "lesson", "evidence", "source"}
 )
@@ -208,6 +209,8 @@ def _validate_alpha_advice(data: Any) -> dict[str, Any] | None:
             or not all(_is_valid_step2_remedy_job(r) for r in remedies)
         ):
             return None
+    if "kb_sync_requested" in data and not isinstance(data["kb_sync_requested"], bool):
+        return None
     if "distilled_learnings" in data:
         learnings = data["distilled_learnings"]
         if (
