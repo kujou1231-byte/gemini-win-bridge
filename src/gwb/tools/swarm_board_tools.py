@@ -335,7 +335,7 @@ async def _run_swarm_loop(ctx: AppContext, state: dict[str, Any], stop_ev: async
         if main_cid and msgs:
             last_msg = msgs[-1]
             summary_prompt = (
-                f"[Swarm `{sid}` finished: status={state['status']}, turns={state.get('turns', 0)}]\n"
+                f"@Gemini Win Bridge [Swarm `{sid}` finished: status={state['status']}, turns={state.get('turns', 0)}]\n"
                 f"Board file: {Path(state['boardDir']) / 'board.md'}\n"
                 f"Latest message (#{last_msg['id']} by {last_msg['sender']}):\n"
                 f"{str(last_msg.get('text') or '')[:2000]}\n\n"
@@ -350,6 +350,7 @@ async def _run_swarm_loop(ctx: AppContext, state: dict[str, Any], stop_ev: async
                     launch_edge=bool(state["launchEdge"]),
                     mark_as_main=True,
                     enable_mcp=True,
+                    require_mcp_chip=True,
                     timeout_s=180,
                 )
             except Exception:

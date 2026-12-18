@@ -232,7 +232,7 @@ def _build_callback_message(state: dict[str, Any], payload: dict[str, Any]) -> s
     summary = json.dumps(payload, ensure_ascii=False, indent=2)[:3500]
     next_inst = state.get("nextInstruction") or "Review the callback payload and proceed with the next step."
     return (
-        f"[Task Watcher Callback: `{state['name']}` (`{state['watcherId']}`)]\n"
+        f"@Gemini Win Bridge [Task Watcher Callback: `{state['name']}` (`{state['watcherId']}`)]\n"
         f"- TargetType: `{state['targetType']}` | TargetId: `{state.get('targetId') or '-'}`\n"
         f"- Triggered: `{payload.get('outcome')}`\n"
         f"- Payload:\n```json\n{summary}\n```\n"
@@ -297,6 +297,7 @@ async def _deliver_callback(
                 auto_rename=True,
                 delete_after=False,
                 enable_mcp=True,
+                require_mcp_chip=True,
                 cdp_url=cdp_url,
                 launch_edge=launch_edge,
             ),
@@ -327,7 +328,7 @@ async def _deliver_callback(
         )
         digest = str(sub_res.get("reply") or msg)[:2500]
         if main_cid:
-            push_msg = f"[Watcher `{state['name']}` Sub-Chat Digest]\n{digest}\n\nNextInstruction: {state.get('nextInstruction') or 'Continue.'}"
+            push_msg = f"@Gemini Win Bridge [Watcher `{state['name']}` Sub-Chat Digest]\n{digest}\n\nNextInstruction: {state.get('nextInstruction') or 'Continue.'}"
             await _deliver_with_retry(
                 lambda: gemini_web_tools.enqueue_and_flush_main_chat(
                     main_cid,
@@ -337,6 +338,7 @@ async def _deliver_callback(
                     launch_edge=launch_edge,
                     mark_as_main=True,
                     enable_mcp=True,
+                    require_mcp_chip=True,
                     wait_reply=False,
                     timeout_s=180,
                 ),
@@ -360,6 +362,7 @@ async def _deliver_callback(
                 launch_edge=launch_edge,
                 mark_as_main=True,
                 enable_mcp=True,
+                require_mcp_chip=True,
                 wait_reply=False,
                 timeout_s=180,
             ),

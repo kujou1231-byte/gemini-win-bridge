@@ -115,7 +115,7 @@ def bind_chat_cdp_url(chat_id: str, cdp_url: str, *, url: str = "") -> None:
             "url": url or f"https://gemini.google.com/app/{cid}",
         }
     )
-    if url and not entry.get("url"):
+    if url and (_APP_BASE_RE.match(url.strip()) or not entry.get("url")):
         entry["url"] = url
     entry["cdpUrl"] = clean_cdp
     entry["updatedAt"] = time.time()
@@ -147,6 +147,32 @@ def chat_cdp_registry() -> dict[str, str]:
             if cid and cdp:
                 reg[cid] = cdp
     return reg
+
+
+def resolve_chat_app_base_url(
+    chat_id: str | None, fallback_url: str | None = None, default: str = "https://gemini.google.com/app"
+) -> str:
+    """Resolve the registered /u/N/app base URL for *chat_id*, falling back to *fallback_url*."""
+    cid = str(chat_id or "").strip()
+    if cid:
+        for rec in _load_sessions():
+            if not isinstance(rec, dict) or rec.get("chatId") != cid:
+                continue
+            rec_url = str(rec.get("url") or "").strip()
+            if rec_url and _APP_BASE_RE.match(rec_url):
+                return _app_base_url(rec_url, default)
+        wake_dir = config_dir() / "wake-jobs"
+        if wake_dir.is_dir():
+            for path in sorted(wake_dir.glob("*.json")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(data, dict) and str(data.get("alphaChatId") or "").strip() == cid:
+                    alpha_base = str(data.get("alphaBase") or "").strip()
+                    if alpha_base and _APP_BASE_RE.match(alpha_base):
+                        return _app_base_url(alpha_base, default)
+    return _app_base_url(fallback_url, default)
 
 
 def resolve_chat_cdp_url(chat_id: str | None) -> str | None:
@@ -218,17 +244,26 @@ def _mailbox_path(chat_id: str) -> Path:
 
 
 def enqueue_main_chat_message(chat_id: str, sender: str, body: str) -> dict[str, Any]:
-    """Append a pending callback message to the MainChatMailbox queue."""
+    """Append a pending callback message to the MainChatMailbox queue (idempotent per sender+body)."""
     if not chat_id or not body.strip():
         raise ToolError("chat_id and non-empty body are required")
+    clean_sender = str(sender or "Agent").strip() or "Agent"
+    clean_body = body.strip()
     entry = {
         "id": uuid.uuid4().hex[:8],
         "ts": time.time(),
-        "sender": str(sender or "Agent").strip() or "Agent",
-        "body": body.strip(),
+        "sender": clean_sender,
+        "body": clean_body,
     }
     path = _mailbox_path(chat_id)
     with MAILBOX_LOCK:
+        existing = _read_mailbox_unlocked(path)
+        for obj in existing:
+            if (
+                str(obj.get("sender") or "").strip() == clean_sender
+                and str(obj.get("body") or "").strip() == clean_body
+            ):
+                return obj
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -285,6 +320,9 @@ def drain_mailbox_messages(chat_id: str) -> list[dict[str, Any]]:
     return items
 
 
+_GWB_PREFIX_RE = re.compile(r"^\s*@Gemini\s+Win\s+Bridge[\s:：,，]*", re.IGNORECASE)
+
+
 def coalesce_mailbox_messages(items: list[dict[str, Any]]) -> str:
     """Merge 1..N queued messages into a single appended prompt for the main chat."""
     if not items:
@@ -294,12 +332,14 @@ def coalesce_mailbox_messages(items: list[dict[str, Any]]) -> str:
         body = str(item.get("body", "")).strip()
         if item.get("sender") == "AutoContinue":
             return body
-        return f"[子任务汇报 · {item.get('sender', 'Agent')}]\n{body}"
-    lines = [f"[汇总 {len(items)} 条后台汇报 — 统一追加到主对话末尾]"]
+        cleaned = _GWB_PREFIX_RE.sub("", body).strip() or body
+        return f"@Gemini Win Bridge [子任务汇报 · {item.get('sender', 'Agent')}]\n{cleaned}"
+    lines = [f"@Gemini Win Bridge [汇总 {len(items)} 条后台汇报 — 统一追加到主对话末尾]"]
     for idx, item in enumerate(items, 1):
         body = str(item.get("body", "")).strip()
         if item.get("sender") == "AutoContinue":
             lines.append(f"{idx}. {body}")
         else:
-            lines.append(f"{idx}. [{item.get('sender', 'Agent')}] {body}")
+            cleaned = _GWB_PREFIX_RE.sub("", body).strip() or body
+            lines.append(f"{idx}. [{item.get('sender', 'Agent')}] {cleaned}")
     return "\n\n".join(lines)

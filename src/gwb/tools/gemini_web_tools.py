@@ -55,6 +55,7 @@ from gwb.tools.gemini_mailbox import (  # noqa: F401
     drain_mailbox_messages,
     enqueue_main_chat_message,
     peek_mailbox_messages,
+    resolve_chat_app_base_url,
     resolve_chat_cdp_url,
 )
 
@@ -505,6 +506,18 @@ async def _safe_focus_no_raf_hang(
             }
             if (typeof el.focus === 'function') {
                 el.focus();
+            }
+            if (el.isContentEditable) {
+                try {
+                    const sel = window.getSelection();
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    range.collapse(false);
+                    if (sel) {
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                    }
+                } catch (_e) {}
             }
             return { ok: true };
         }""",
@@ -1190,19 +1203,57 @@ async def _activate_mcp_connector(page: Page, box: Any) -> bool:
         if await _strip_draft_preserving_single_mcp_chip(page, box):
             return True
 
-    panel_sel = '.at-mentions-v2-panel, .cdk-overlay-pane mat-option'
+    panel_sel = (
+        '.at-mentions-v2-panel, [class*="at-mention"], '
+        '.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="listbox"], '
+        '.cdk-overlay-pane [role="menu"]'
+    )
     option_sel = (
         'button.at-mentions-v2-item, .at-mentions-v2-panel [role="menuitem"], '
         '.cdk-overlay-pane [role="menuitem"], mat-option, [role="option"], '
         '.cdk-overlay-pane button, .cdk-overlay-pane [role="listitem"]'
     )
-    already_bound = await _chat_explicitly_has_gwb_connector_in_dom(page)
-    max_attempts = 1 if already_bound else 2
+    max_attempts = 3
     for attempt in range(max_attempts):
         try:
             await _safe_focus_and_clear_editor(page, box, force_select_all=True, preserve_mcp_chip=False)
             await asyncio.sleep(0.1)
-            await page.keyboard.type("@", delay=35)
+            if attempt >= 1:
+                await _safe_eval(
+                    box,
+                    """(el) => {
+                        if (!el) return false;
+                        if (typeof el.focus === 'function') el.focus();
+                        try {
+                            const target = el.querySelector('p') || el;
+                            const sel = window.getSelection();
+                            const range = document.createRange();
+                            range.selectNodeContents(target);
+                            range.collapse(false);
+                            if (sel) {
+                                sel.removeAllRanges();
+                                sel.addRange(range);
+                            }
+                        } catch (_e) {}
+                        return true;
+                    }""",
+                )
+            if attempt == 2:
+                await page.keyboard.insert_text("@")
+                await _safe_eval(
+                    box,
+                    """(el) => {
+                        if (!el) return false;
+                        try {
+                            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: '@', inputType: 'insertText' }));
+                        } catch (_e) {
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                        }
+                        return true;
+                    }""",
+                )
+            else:
+                await page.keyboard.type("@", delay=35)
             try:
                 await page.locator(panel_sel).first.wait_for(state="visible", timeout=2200)
             except Exception:
@@ -1247,6 +1298,12 @@ async def _activate_mcp_connector(page: Page, box: Any) -> bool:
 
             has_html_probe = callable(getattr(box, "inner_html", None)) or callable(getattr(box, "evaluate", None))
             chip_ok = await _box_has_valid_mcp_chip(box) if has_html_probe else True
+            if has_html_probe and not chip_ok:
+                for _ in range(3):
+                    await asyncio.sleep(0.2)
+                    if await _box_has_valid_mcp_chip(box):
+                        chip_ok = True
+                        break
             if chip_ok:
                 readable, cur_txt = await _read_editor_text(box)
                 if readable:
@@ -1483,7 +1540,7 @@ async def _editor_still_holds_unsent_prompt(box: Any, prompt_fps: tuple[str, ...
 
 async def _send_prompt_on_page(
     page: Page, prompt: str, files: list[str] | None, *, enable_mcp: bool = True,
-    new_chat: bool = False, task_mode: bool | None = None,
+    require_mcp_chip: bool = False, new_chat: bool = False, task_mode: bool | None = None,
 ) -> tuple[int, str]:
     global _LAST_SEND_COMPLETED_PERF_TS
     _LAST_SEND_COMPLETED_PERF_TS = 0.0
@@ -1538,6 +1595,10 @@ async def _send_prompt_on_page(
                 )
                 # Root-cause #2 fix: forcibly clear any stale draft (e.g. 102,391 chars) and assert length == 0.
                 await _safe_focus_and_clear_editor(page, box, force_select_all=False, preserve_mcp_chip=False)
+                if require_mcp_chip:
+                    raise ToolError(
+                        f"未能激活 @{MCP_CONNECTOR_NAME} 扩展标签 (mcp_chip_missing)，已中止裸发以保留信箱重试"
+                    )
         finally:
             _LAST_SEND_STAGE_TIMINGS["mcp_activate_ms"] = round((time.perf_counter() - t_mcp0) * 1000.0, 2)
     else:
@@ -1819,9 +1880,12 @@ async def _get_or_create_gwb_worker_page(browser: Any) -> Page | None:
 async def _switch_chat_spa(page: Page, chat_id: str | None) -> None:
     """Switch chats inside the current Gemini SPA tab via clicks, falling back to goto only when needed."""
     url = getattr(page, "url", "") or ""
-    base_url = _app_base_url(url, GEMINI_APP_URL)
+    base_url = resolve_chat_app_base_url(chat_id, url, GEMINI_APP_URL)
+    cur_base = _app_base_url(url, "")
     dest = f"{base_url}/{chat_id}" if chat_id else base_url
-    if "gemini.google.com" not in url.lower():
+    if "gemini.google.com" not in url.lower() or (
+        chat_id and cur_base and cur_base.lower() != base_url.lower()
+    ):
         await _safe_goto(page, dest, timeout_ms=25000)
         await _mark_gwb_worker_page(page)
         return
@@ -2184,11 +2248,18 @@ async def _send_and_wait_with_self_heal(
     timeout_s: int,
     *,
     enable_mcp: bool = True,
+    require_mcp_chip: bool = False,
     new_chat: bool = False,
     task_mode: bool | None = None,
 ) -> str:
     prev_count, prev_text = await _send_prompt_on_page(
-        page, prompt, files, enable_mcp=enable_mcp, new_chat=new_chat, task_mode=task_mode
+        page,
+        prompt,
+        files,
+        enable_mcp=enable_mcp,
+        require_mcp_chip=require_mcp_chip,
+        new_chat=new_chat,
+        task_mode=task_mode,
     )
     try:
         return await _wait_response_stable(page, prev_count, prev_text, timeout_s)
@@ -2219,6 +2290,7 @@ async def send_and_collect_on_chat(
     auto_rename: bool = True,
     delete_after: bool = False,
     enable_mcp: bool = True,
+    require_mcp_chip: bool = False,
     task_mode: bool | None = None,
     mark_as_main: bool = False,
     close_extra_tabs: bool = False,
@@ -2264,6 +2336,7 @@ async def send_and_collect_on_chat(
                     files or [],
                     timeout_s,
                     enable_mcp=enable_mcp,
+                    require_mcp_chip=require_mcp_chip,
                     new_chat=not chat_id,
                     task_mode=effective_task_mode,
                 )
@@ -2354,6 +2427,7 @@ async def enqueue_and_flush_main_chat(
     launch_edge: bool = False,
     mark_as_main: bool = True,
     enable_mcp: bool = True,
+    require_mcp_chip: bool | None = None,
     close_extra_tabs: bool = False,
     wait_reply: bool = True,
     timeout_s: int = 180,
@@ -2361,6 +2435,7 @@ async def enqueue_and_flush_main_chat(
     """Queue a message to MainChatMailbox, wait for main chat idle, coalesce pending items, and append."""
     if not chat_id or not body.strip():
         raise ToolError("chat_id and non-empty body are required")
+    must_chip = bool(enable_mcp) if require_mcp_chip is None else (bool(enable_mcp) and bool(require_mcp_chip))
     cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
@@ -2398,10 +2473,11 @@ async def enqueue_and_flush_main_chat(
                             except Exception:
                                 prev_uq = 0
                         prev_count, prev_text = await _send_prompt_on_page(
-                            page, merged, [], enable_mcp=enable_mcp
+                            page, merged, [], enable_mcp=enable_mcp, require_mcp_chip=must_chip
                         )
                         _mark_streaming(chat_id, _STREAMING_GRACE_S)
-                        head = merged[:6]
+                        body_probe = _strip_mcp_chip_tokens(merged)
+                        head = (body_probe or merged).strip()[:12]
                         retried_click = False
                         submitted = not hasattr(page, "locator")
                         for tick in range(10):
@@ -2426,7 +2502,8 @@ async def enqueue_and_flush_main_chat(
                                         rem = raw_rem.strip()
                             except Exception:
                                 rem = ""
-                            if head and head not in rem:
+                            clean_rem = _strip_mcp_chip_tokens(rem).strip()
+                            if head and head not in clean_rem and head not in rem:
                                 submitted = True
                                 break
                             if tick >= 4 and not retried_click:
@@ -2453,7 +2530,7 @@ async def enqueue_and_flush_main_chat(
                             "stageTimingsMs": get_last_send_stage_timings(),
                         }
                     reply = await _send_and_wait_with_self_heal(
-                        page, merged, [], timeout_s, enable_mcp=enable_mcp
+                        page, merged, [], timeout_s, enable_mcp=enable_mcp, require_mcp_chip=must_chip
                     )
                     ack_mailbox_messages(chat_id, sent_ids)
                     return {
@@ -2653,7 +2730,7 @@ async def _handle_followup(args: dict, cdp_url: str, launch_edge: bool) -> list[
                     page = await _get_or_create_primary_page(browser, chat_id=chat_id)
                     if cleanup_extra_tabs:
                         await _close_extra_tabs(browser, page)
-                    base_url = _app_base_url(page.url, GEMINI_APP_URL)
+                    base_url = resolve_chat_app_base_url(chat_id, page.url, GEMINI_APP_URL)
                     dest = target_url or f"{base_url}/{chat_id}"
                     if chat_id and not target_url and "gemini.google.com" in (page.url or "").lower():
                         if _extract_chat_id(page.url) != chat_id:
@@ -2696,7 +2773,7 @@ async def _handle_switch(args: dict, cdp_url: str, launch_edge: bool) -> list[di
             try:
                 page = await _get_or_create_primary_page(browser, chat_id=chat_id)
                 closed = await _close_extra_tabs(browser, page) if close_extra else 0
-                base_url = _app_base_url(page.url, GEMINI_APP_URL)
+                base_url = resolve_chat_app_base_url(chat_id, page.url, GEMINI_APP_URL)
                 dest = base_url if new_chat else (target_url or f"{base_url}/{chat_id}")
                 if not target_url and "gemini.google.com" in (page.url or "").lower():
                     await _switch_chat_spa(page, None if new_chat else chat_id)
@@ -2847,8 +2924,9 @@ async def _handle_tag_main(args: dict, cdp_url: str, launch_edge: bool) -> list[
             browser = await _connect_cdp_strict(p, cdp_url, launch_edge)
             try:
                 page = await _get_or_create_primary_page(browser, chat_id=chat_id)
+                base_url = resolve_chat_app_base_url(chat_id, page.url, GEMINI_APP_URL)
                 if "gemini.google.com" not in (page.url or "").lower():
-                    await _safe_goto(page, f"{GEMINI_APP_URL}/{chat_id}", timeout_ms=30000)
+                    await _safe_goto(page, f"{base_url}/{chat_id}", timeout_ms=30000)
                     await asyncio.sleep(1.2)
                 elif _extract_chat_id(page.url) != chat_id:
                     await _switch_chat_spa(page, chat_id)

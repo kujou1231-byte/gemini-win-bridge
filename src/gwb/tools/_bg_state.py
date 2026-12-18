@@ -19,6 +19,7 @@ _TRANSIENT_WEB_MARKERS = (
     "timeout",
     "timed out",
     "超时",
+    "mcp_chip_missing",
 )
 
 

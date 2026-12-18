@@ -1994,3 +1994,298 @@ async def test_task_mode_flag_in_run_parallel_and_followup(ws, tmp_path, monkeyp
     assert not err2, blocks2
     assert req_calls == [("https://gemini.google.com/u/1/app/existing123", True)]
     assert "followup-ok" in blocks2[0]["text"]
+
+
+def test_subtask_callback_prefixes_gwb_and_dedups_mailbox(tmp_path, monkeypatch):
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    e1 = gemini_web_tools.enqueue_main_chat_message("main_dedup", "Watch/build", "构建完成")
+    e2 = gemini_web_tools.enqueue_main_chat_message("main_dedup", "Watch/build", "构建完成")
+    assert e1["id"] == e2["id"]
+    assert len(gemini_web_tools.peek_mailbox_messages("main_dedup")) == 1
+
+    single = gemini_web_tools.coalesce_mailbox_messages(
+        [{"sender": "Watch/build", "body": "[Task Watcher Callback] ok"}]
+    )
+    assert single.startswith("@Gemini Win Bridge [子任务汇报 · Watch/build]\n")
+
+    single_prefixed = gemini_web_tools.coalesce_mailbox_messages(
+        [{"sender": "Swarm:sw1", "body": "@Gemini Win Bridge 已有前缀"}]
+    )
+    assert single_prefixed == "@Gemini Win Bridge [子任务汇报 · Swarm:sw1]\n已有前缀"
+
+    multi = gemini_web_tools.coalesce_mailbox_messages(
+        [
+            {"sender": "Swarm:sw1", "body": "任务1"},
+            {"sender": "Watch/build", "body": "@Gemini Win Bridge 任务2"},
+        ]
+    )
+    assert multi.startswith("@Gemini Win Bridge [汇总 2 条后台汇报")
+    assert "2. [Watch/build] 任务2" in multi
+    assert gemini_web_tools.coalesce_mailbox_messages([{"sender": "AutoContinue", "body": "继续"}]) == "继续"
+
+
+async def test_enqueue_and_flush_aborts_when_mcp_chip_missing_and_preserves_mailbox(tmp_path, monkeypatch):
+    from gwb.tools._bg_state import is_transient_web_error
+
+    async def fast_sleep(_sec):
+        return None
+
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(gemini_web_tools.asyncio, "sleep", fast_sleep)
+
+    class FakeBox:
+        def __init__(self, state):
+            self.state = state
+
+        async def is_visible(self, **_kw):
+            return True
+
+        async def click(self, **_kw):
+            return None
+
+        async def inner_html(self):
+            return self.state["html"]
+
+        async def inner_text(self):
+            return self.state["text"]
+
+        async def evaluate(self, expr: str):
+            if "el.innerText ?? el.value" in expr:
+                return self.state["text"]
+            if "cloneNode" in expr:
+                self.state["html"] = '<p><span data-at-mention-chip="true">Gemini Win Bridge</span> </p>'
+                self.state["text"] = "Gemini Win Bridge "
+                return {"ok": True, "text": self.state["text"]}
+            return {"ok": True}
+
+    class FakeSendBtn:
+        def __init__(self, state):
+            self.state = state
+
+        async def is_visible(self, **_kw):
+            return True
+
+        async def is_disabled(self, **_kw):
+            return False
+
+        async def get_attribute(self, name: str, **_kw):
+            return "false" if name == "aria-disabled" else None
+
+        async def click(self, **_kw):
+            self.state["sent"].append((self.state["html"], self.state["text"]))
+            self.state["html"] = "<p><br></p>"
+            self.state["text"] = ""
+
+    class FakeKeyboard:
+        def __init__(self, state):
+            self.state = state
+
+        async def press(self, key: str):
+            if key == "Backspace":
+                self.state["text"] = ""
+                self.state["html"] = ""
+
+        async def insert_text(self, txt: str):
+            self.state["text"] += txt
+
+    class FakePage:
+        def __init__(self, state):
+            self.url = "https://gemini.google.com/u/1/app/main_chip_01"
+            self.state = state
+            self.keyboard = FakeKeyboard(state)
+
+        def locator(self, sel: str):
+            class Wrap:
+                def __init__(self, target):
+                    self.first = target
+
+            if sel in gemini_web_tools._INPUT_SELECTORS:
+                return Wrap(FakeBox(self.state))
+            if sel in gemini_web_tools._SEND_SELECTORS:
+                return Wrap(FakeSendBtn(self.state))
+            return Wrap(type("E", (), {"count": staticmethod(lambda: __import__("asyncio").sleep(0, result=0)), "is_visible": staticmethod(lambda **_k: __import__("asyncio").sleep(0, result=False))})())
+
+        async def title(self):
+            return "Gemini"
+
+        async def evaluate(self, _expr: str):
+            return ""
+
+    class FakeBrowser:
+        def __init__(self, page):
+            self._pages = [page]
+
+        async def close(self):
+            return None
+
+    class FakePW:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    state = {"html": "", "text": "", "sent": []}
+    page = FakePage(state)
+    fake_browser = FakeBrowser(page)
+
+    async def fake_connect(_p, _cdp_url, _launch):
+        return fake_browser
+
+    async def fake_wait_idle(_pg, timeout_s=45):
+        return True
+
+    async def fake_page_issue(_pg):
+        return None
+
+    async def fake_extract(_pg):
+        return (1, "prev")
+
+    activate_flag = [False]
+
+    async def fake_activate(_pg, _bx):
+        if activate_flag[0]:
+            state["html"] = '<p><span data-at-mention-chip="true">Gemini Win Bridge</span> </p>'
+            state["text"] = "Gemini Win Bridge "
+            return True
+        return False
+
+    monkeypatch.setattr(gemini_web_tools, "async_playwright", lambda: FakePW())
+    monkeypatch.setattr(gemini_web_tools.browser_tools, "_connect_cdp", fake_connect)
+    monkeypatch.setattr(gemini_web_tools.browser_tools, "_all_pages", lambda b: b._pages)
+    monkeypatch.setattr(gemini_web_tools, "_wait_idle_before_send", fake_wait_idle)
+    monkeypatch.setattr(gemini_web_tools, "_page_state_issue", fake_page_issue)
+    monkeypatch.setattr(gemini_web_tools, "_extract_last_response", fake_extract)
+    monkeypatch.setattr(gemini_web_tools, "_ensure_main_chat_prefix", lambda _p, _c: __import__("asyncio").sleep(0, result=None))
+    monkeypatch.setattr(gemini_web_tools, "_activate_mcp_connector", fake_activate)
+    monkeypatch.setattr(gemini_web_tools, "_spawn_bg", lambda coro: coro.close() if hasattr(coro, "close") else None)
+
+    with pytest.raises(ToolError, match="mcp_chip_missing") as exc_info:
+        await gemini_web_tools.enqueue_and_flush_main_chat(
+            "main_chip_01",
+            "Watch/build",
+            "构建已通过",
+            mark_as_main=False,
+            close_extra_tabs=False,
+            wait_reply=False,
+        )
+    assert is_transient_web_error(exc_info.value) is True
+    assert state["sent"] == []
+    assert len(gemini_web_tools.peek_mailbox_messages("main_chip_01")) == 1
+
+    activate_flag[0] = True
+    res = await gemini_web_tools.enqueue_and_flush_main_chat(
+        "main_chip_01",
+        "Watch/build",
+        "构建已通过",
+        mark_as_main=False,
+        close_extra_tabs=False,
+        wait_reply=False,
+    )
+    assert res["sentOnly"] is True
+    assert res["coalescedCount"] == 1
+    assert len(state["sent"]) == 1
+    assert "@Gemini Win Bridge" not in state["sent"][0][1]
+    assert "[子任务汇报 · Watch/build]" in state["sent"][0][1]
+    assert gemini_web_tools.peek_mailbox_messages("main_chip_01") == []
+
+
+async def test_activate_mcp_connector_retries_even_when_chat_already_has_historical_chip(monkeypatch):
+    async def fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr(gemini_web_tools.asyncio, "sleep", fast_sleep)
+
+    state = {"attempts": 0, "html": "", "text": ""}
+
+    class FakeKeyboard:
+        async def press(self, key: str):
+            if key == "Backspace":
+                state["html"] = ""
+                state["text"] = ""
+
+        async def type(self, txt: str, delay: int = 0):
+            if "@" in txt:
+                state["attempts"] += 1
+            state["text"] += txt
+
+        async def insert_text(self, txt: str):
+            state["text"] += txt
+
+    class FakeOpt:
+        @property
+        def first(self):
+            return self
+
+        def filter(self, **_kw):
+            return self
+
+        async def wait_for(self, **_kw):
+            if state["attempts"] == 1:
+                raise TimeoutError("first @ menu open missed")
+            return None
+
+        async def click(self, **_kw):
+            state["html"] = '<p><span data-at-mention-chip="true">Gemini Win Bridge</span> </p>'
+            state["text"] = "Gemini Win Bridge "
+
+    class FakeBox:
+        async def click(self, **_kw):
+            return None
+
+        async def inner_html(self):
+            return state["html"]
+
+        async def inner_text(self):
+            return state["text"]
+
+        async def evaluate(self, _expr: str):
+            return {"ok": True}
+
+    class FakePage:
+        url = "https://gemini.google.com/u/1/app/hist_chip_1"
+        keyboard = FakeKeyboard()
+
+        def locator(self, _sel: str):
+            return FakeOpt()
+
+        async def title(self):
+            return "Gemini"
+
+        async def evaluate(self, expr: str):
+            if "data-at-mention-chip" in expr:
+                return True
+            return ""
+
+    ok = await gemini_web_tools._activate_mcp_connector(FakePage(), FakeBox())
+    assert ok is True
+    assert state["attempts"] == 2
+
+
+async def test_switch_chat_spa_preserves_registered_account_route_u1(tmp_path, monkeypatch):
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    gemini_web_tools.bind_chat_cdp_url(
+        "target_u1_cid",
+        "http://127.0.0.1:9222",
+        url="https://gemini.google.com/u/1/app/target_u1_cid",
+    )
+
+    class FakePage:
+        def __init__(self, url: str):
+            self.url = url
+            self.goto_urls: list[str] = []
+
+        async def goto(self, url: str, **_kw):
+            self.goto_urls.append(url)
+            self.url = url
+
+        async def evaluate(self, _expr: str):
+            return None
+
+    pg_u0 = FakePage("https://gemini.google.com/app/other_u0_cid")
+    await gemini_web_tools._switch_chat_spa(pg_u0, "target_u1_cid")
+    assert pg_u0.goto_urls == ["https://gemini.google.com/u/1/app/target_u1_cid"]
+
+    pg_newtab = FakePage("edge://newtab/")
+    await gemini_web_tools._switch_chat_spa(pg_newtab, "target_u1_cid")
+    assert pg_newtab.goto_urls == ["https://gemini.google.com/u/1/app/target_u1_cid"]
