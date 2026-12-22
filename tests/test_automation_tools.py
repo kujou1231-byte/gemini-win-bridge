@@ -87,3 +87,126 @@ async def test_schedule_task_namespace_guard_and_list(ws, tmp_path):
     blocks, err = await disp.call("schedule_task", {"Action": "list"})
     assert not err
     assert "gwb-job-" in blocks[0]["text"]
+
+
+async def test_browser_default_routes_to_ego_and_cdp_override_preserved(ws, tmp_path, monkeypatch):
+    from gwb.tools.dispatcher import ToolError
+
+    ego_calls = []
+
+    async def fake_run_ego(js_body, payload, timeout_s=90):
+        ego_calls.append({"js": js_body, "payload": payload, "timeout_s": timeout_s})
+        if "list_spaces" in js_body:
+            return {
+                "ok": True,
+                "mode": "list_spaces",
+                "spaces": [{"id": 1, "name": "demo", "ownership": "agent", "recentTabTitles": ["Tab A"]}],
+            }
+        return {
+            "ok": True,
+            "logs": ["finished TaskSpace (keep: [])"],
+            "finished": True,
+            "handedOff": False,
+            "captchaHit": None,
+            "shotSaved": False,
+        }
+
+    monkeypatch.setattr(browser_tools, "_resolve_ego_browser_exe", lambda: r"C:\fake\ego-browser.exe")
+    monkeypatch.setattr(browser_tools, "_run_ego_script", fake_run_ego)
+
+    disp = Dispatcher(_make_ctx(ws, tmp_path), HANDLERS)
+    blocks, err = await disp.call("browser_inspect", {"Screenshot": False})
+    assert not err, blocks
+    assert "Ego TaskSpaces (1)" in blocks[0]["text"]
+    assert ego_calls[-1]["payload"]["spaceName"] == browser_tools.EGO_DEFAULT_SPACE
+
+    blocks2, err2 = await disp.call(
+        "browser_act",
+        {"SpaceName": "custom-space", "Action": "finish", "CaptureAfter": False},
+    )
+    assert not err2, blocks2
+    assert ego_calls[-1]["payload"]["spaceName"] == "custom-space"
+    assert ego_calls[-1]["payload"]["steps"] == [{"action": "finish"}]
+
+    # hand_off routes cleanly through Ego as well
+    blocks3, err3 = await disp.call(
+        "browser_act",
+        {"SpaceName": "login-space", "Action": "hand_off", "CaptureAfter": False},
+    )
+    assert not err3, blocks3
+    assert ego_calls[-1]["payload"]["spaceName"] == "login-space"
+    assert ego_calls[-1]["payload"]["steps"] == [{"action": "hand_off"}]
+
+    # Explicit CdpUrl bypasses Ego backend
+    assert browser_tools._use_ego_backend({"CdpUrl": "http://127.0.0.1:9222"}) is False
+    assert browser_tools._use_ego_backend({"LaunchEdge": True}) is False
+    assert browser_tools._use_ego_backend({}) is True
+
+    # Missing upload file still rejected before calling Ego
+    with_err, is_err = await disp.call(
+        "browser_act",
+        {"Action": "upload_file", "FilePaths": [str(tmp_path / "missing.png")]},
+    )
+    assert is_err and "does not exist" in with_err[0]["text"]
+
+
+async def test_connect_cdp_refuses_launching_edge_on_non_9223_when_ego_installed(monkeypatch):
+    from gwb.tools.dispatcher import ToolError
+
+    class FailChromium:
+        async def connect_over_cdp(self, *_a, **_kw):
+            raise RuntimeError("connection refused")
+
+    class FakePW:
+        chromium = FailChromium()
+
+    monkeypatch.setattr(browser_tools, "_resolve_ego_browser_exe", lambda: r"C:\fake\ego-browser.exe")
+    monkeypatch.setattr(browser_tools, "_evict_hung_zombie_pages", lambda _u: [])
+    with pytest.raises(ToolError, match="ego lite"):
+        await browser_tools._connect_cdp(FakePW(), "http://127.0.0.1:9222", True)
+
+
+def test_instructions_enforce_ego_browser_rules(ws, tmp_path):
+    from gwb.server.app import instructions_for
+
+    for lang in ("en", "zh"):
+        ctx = AppContext(
+            config=Config(connect="local", listen_port=7676, workspace=[str(ws)], language=lang),
+            guard=PathGuard([str(ws)], [str(tmp_path / "cfg")]),
+            sessions=SessionStore(7200),
+            audit=AuditLog(200),
+            approvals=Approvals(),
+            lang=lang,
+        )
+        txt = instructions_for(ctx)
+        assert "ego-browser" in txt
+        assert "ego-browser skill" in txt
+        assert "task.finish({ keep: [] })" in txt
+        assert "task.handOff()" in txt
+        assert "Network.clearBrowserCookies" in txt
+        assert "Network.clearBrowserCache" in txt
+        assert "Storage.clearCookies" in txt
+        assert "Storage.clearDataForOrigin" in txt
+        assert "Network.deleteCookies" in txt
+
+
+async def test_run_ego_script_parses_result_from_stderr(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("GWB_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(browser_tools, "_resolve_ego_browser_exe", lambda: r"C:\fake\ego-browser.exe")
+
+    class FakeProc:
+        returncode = 0
+
+        async def communicate(self):
+            payload = browser_tools._EGO_RESULT_MARKER + json.dumps({"ok": True, "mode": "list_spaces", "spaces": []})
+            return b"", (payload + "\r\n").encode("utf-8")
+
+    async def fake_exec(*_a, **_kw):
+        return FakeProc()
+
+    monkeypatch.setattr(browser_tools.asyncio, "create_subprocess_exec", fake_exec)
+    res = await browser_tools._run_ego_script('_emit({ ok: true });', {})
+    assert res["ok"] is True
+    assert res["mode"] == "list_spaces"

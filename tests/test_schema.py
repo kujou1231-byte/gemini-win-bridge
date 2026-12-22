@@ -46,9 +46,9 @@ EXPECTED: dict[str, tuple[list[str], list[str]]] = {
         ["Action", "X", "Y", "Text", "Keys", "WindowTitle", "Delta", "Clear", "PressEnter", "WaitMs", "CaptureAfter", "Steps"],
         [],
     ),
-    "browser_inspect": (["CdpUrl", "TabIndex", "Url", "Screenshot", "LaunchEdge", "IncludeConsole", "IncludeNetwork", "IncludeStorage", "ListenMs"], []),
+    "browser_inspect": (["SpaceName", "CdpUrl", "TabIndex", "Url", "Screenshot", "LaunchEdge", "IncludeConsole", "IncludeNetwork", "IncludeStorage", "ListenMs"], []),
     "browser_act": (
-        ["CdpUrl", "TabIndex", "LaunchEdge", "CaptureAfter", "Action", "Url", "Selector", "Text", "Placeholder", "Label", "FilePaths", "Keys", "X", "Y", "Clear", "PressEnter", "WaitMs", "Steps"],
+        ["SpaceName", "CdpUrl", "TabIndex", "LaunchEdge", "CaptureAfter", "Action", "Url", "Selector", "Text", "Placeholder", "Label", "FilePaths", "Keys", "X", "Y", "Clear", "PressEnter", "WaitMs", "Steps"],
         [],
     ),
     "schedule_task": (

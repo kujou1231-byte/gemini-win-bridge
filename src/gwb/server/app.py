@@ -492,10 +492,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "browser_inspect",
-        "description": "Inspect isolated Edge CDP browser tabs, interactive elements, Console/Network/Storage, and screenshot.",
+        "description": "Inspect browser via ego lite (ego-browser) TaskSpace by default (lists spaces when no Url/SpaceName); falls back to CDP only when CdpUrl is explicitly provided.",
         "input_schema": {
             "type": "object",
             "properties": {
+                "SpaceName": {"type": "string", "description": "Ego TaskSpace name (default gwb-browser)."},
                 "CdpUrl": {"type": "string"},
                 "TabIndex": {"type": "integer"},
                 "Url": {"type": "string"},
@@ -511,15 +512,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "browser_act",
-        "description": "Automate isolated Edge CDP browser (goto, new_tab, click, fill, upload_file, press, wait, read_text). Stops on CAPTCHA.",
+        "description": "Automate browser via ego lite (ego-browser) by default (goto, new_tab, click, fill, upload_file, press, wait, read_text, snapshot, hand_off, finish). Calls task.handOff() on CAPTCHA; falls back to CDP only when CdpUrl is explicit.",
         "input_schema": {
             "type": "object",
             "properties": {
+                "SpaceName": {"type": "string", "description": "Ego TaskSpace name (default gwb-browser)."},
                 "CdpUrl": {"type": "string"},
                 "TabIndex": {"type": "integer"},
                 "LaunchEdge": {"type": "boolean"},
                 "CaptureAfter": {"type": "boolean"},
-                "Action": {"type": "string", "description": "goto|new_tab|click|fill|upload_file|press|wait|read_text"},
+                "Action": {"type": "string", "description": "goto|new_tab|click|fill|upload_file|press|wait|read_text|snapshot|hand_off|finish"},
                 "Url": {"type": "string"},
                 "Selector": {"type": "string"},
                 "Text": {"type": "string"},
@@ -932,9 +934,17 @@ INSTRUCTIONS: dict[str, str] = {
         "grep_search) to verify relevant files before advancing options.\n"
         "- Run tests, builds and git through run_command; its toolSummary "
         "argument is one short sentence saying what the command is for.\n"
-        "- For desktop or isolated Edge browser automation, use desktop_snapshot/desktop_act "
-        "and browser_inspect/browser_act (default CDP http://127.0.0.1:9222); batch multiple "
-        "actions via Steps to reduce confirmation prompts, and use schedule_task for gwb-job-* tasks.\n"
+        "- For all browser tasks (open pages, scrape data, fill forms, click, logged-in actions, screenshots, frontend QA), "
+        "always use the installed ego lite browser (`ego-browser`, fallback `~/.local/share/ego/active_version_dir/ego-browser.exe`) "
+        "via browser_inspect/browser_act (default Ego backend) or `ego-browser nodejs`. Do NOT launch standalone Playwright, "
+        "Puppeteer, Selenium, or Chrome instances and do NOT touch the user's daily Edge window. "
+        "Before the first browser action in a new session or after compaction, run `ego-browser skill` and follow its API "
+        "(it is not Playwright; use full absolute file paths inside ego-browser scripts). "
+        "Follow one-goal-one-space, never close `(user)` tabs, and call `task.finish({{ keep: [] }})` in a new round when done. "
+        "On login walls or CAPTCHAs call `task.handOff()`; NEVER run `Network.clearBrowserCookies`, "
+        "`Network.clearBrowserCache`, or `Storage.clearCookies` without `browserContextId` "
+        "(only `Storage.clearDataForOrigin` or single `Network.deleteCookies`). "
+        "For desktop automation, use desktop_snapshot/desktop_act; batch steps and use schedule_task for gwb-job-* tasks.\n"
         "Additional capabilities: rules_skills (read user rules/skills), mcp_bridge (call local MCP "
         "servers), web_fetch (HTTP/loopback fetch), notify_user (Windows Toast / webhook), "
         "gemini_web_agents (up to 4 parallel Gemini Web agents; pass ParentSession to tag child titles, auto-closes extra tabs, supports single-tab ChatId switch/followup and history cleanup), git_worktree (isolated gwb/* branches), "
@@ -993,9 +1003,14 @@ INSTRUCTIONS: dict[str, str] = {
         "核对实际文件后再给出或推进下一项建议。\n"
         "- 测试、构建与 git 一律通过 run_command 执行；toolSummary 参数用"
         "一句话说明该命令的用途。\n"
-        "- 需要操作桌面或隔离 Edge 浏览器（如 Google Flow 传图）时，用 desktop_snapshot/desktop_act "
-        "与 browser_inspect/browser_act（默认 CDP http://127.0.0.1:9222），优先通过 Steps 数组批量执行"
-        "以减少弹窗确认；定时任务用 schedule_task（仅限 gwb-job-* 命名空间）。\n"
+        "- 所有浏览器任务（打开网页、抓取数据、填表点击、登录态操作、截图、前端 QA/验收）一律走本机 ego lite（`ego-browser`，"
+        "PATH 找不到时用 `~/.local/share/ego/active_version_dir/ego-browser.exe`），可通过 browser_inspect/browser_act（默认 Ego 后端）"
+        "或 `ego-browser nodejs` 执行。严禁私自启动独立 Playwright / Puppeteer / Selenium / Chrome 实例，也不要碰用户日常 Edge 窗口。"
+        "每次新会话或上下文压缩后，首个浏览器动作前先运行 `ego-browser skill` 并严格按其 API 操作（它不是 Playwright，脚本内所有文件路径一律写完整绝对路径）。"
+        "遵循「一目标一 Space」，严禁关闭标记为 `(user)` 的用户标签页；每个目标完成后必须在新一轮调用 `task.finish({{ keep: [] }})` 关闭临时 TaskSpace。"
+        "遇登录或验证码调用 `task.handOff()` 交给用户处理；严禁调用 `Network.clearBrowserCookies`、`Network.clearBrowserCache` 或无 `browserContextId` 的 `Storage.clearCookies`"
+        "（单站清理仅允许 `Storage.clearDataForOrigin` 或单条 `Network.deleteCookies`）。"
+        "桌面操作用 desktop_snapshot/desktop_act，优先通过 Steps 数组批量执行；定时任务用 schedule_task（仅限 gwb-job-* 命名空间）。\n"
         "- 扩展能力：rules_skills（读取本地规则与技能）、mcp_bridge（桥接本地其他 MCP）、"
         "web_fetch（抓取网页/内网接口）、notify_user（桌面 Toast/Webhook 推送）、"
         "gemini_web_agents（在隔离 Edge 中调度网页子 Agent，传 ParentSession 自动给子会话加母会话后缀、默认关闭多余标签、支持单标签页 ChatId 切换续聊与历史清理）、"
