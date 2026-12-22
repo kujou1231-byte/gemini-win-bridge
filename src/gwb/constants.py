@@ -88,7 +88,7 @@ SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", "dist"})
 SHELLS = ("git-bash", "powershell", "cmd")
 
 # --- Web turn-limit auto-continue ------------------------------------------
-TURN_CALL_WARN_AT = 5
+TURN_CALL_WARN_AT = 3
 TURN_AUTO_CONTINUE_AT = 1
 TURN_WINDOW_GAP_S = 300.0
 TURN_AUTO_CONTINUE_DEBOUNCE_S = 25.0

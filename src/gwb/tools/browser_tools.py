@@ -137,6 +137,48 @@ def cdp_lock_for(cdp_url: str = DEFAULT_CDP_URL) -> _LoopAwareLock:
 
 CDP_PAGE_LOCK = cdp_lock_for(DEFAULT_CDP_URL)
 EGO_TASK_LOCK = _LoopAwareLock()
+_CDP_UNREACHABLE_UNTIL: dict[int, float] = {}
+_CDP_UNREACHABLE_COOLDOWN_S = 180.0
+
+
+def is_cdp_port_open(cdp_url: str = DEFAULT_CDP_URL, timeout_s: float = 0.25) -> bool:
+    """Fast TCP probe to avoid spawning Playwright against a closed CDP port."""
+    raw = str(cdp_url or "").strip()
+    target = raw if "://" in raw else f"http://{raw or '127.0.0.1:9222'}"
+    try:
+        host = urlparse(target).hostname or "127.0.0.1"
+    except ValueError:
+        host = "127.0.0.1"
+    port = _cdp_port(cdp_url)
+    try:
+        conn = socket.create_connection((host, port), timeout=timeout_s)
+    except OSError:
+        return False
+    conn.close()
+    return True
+
+
+def is_cdp_port_cooling_down(cdp_url: str = DEFAULT_CDP_URL) -> bool:
+    return time.monotonic() < _CDP_UNREACHABLE_UNTIL.get(_cdp_port(cdp_url), 0.0)
+
+
+def cdp_port_reachable_cached(cdp_url: str = DEFAULT_CDP_URL) -> tuple[bool, bool]:
+    """Return ``(reachable, newly_tripped)`` with per-port unreachable cooldown."""
+    port = _cdp_port(cdp_url)
+    if time.monotonic() < _CDP_UNREACHABLE_UNTIL.get(port, 0.0):
+        return False, False
+    if is_cdp_port_open(cdp_url):
+        _CDP_UNREACHABLE_UNTIL.pop(port, None)
+        return True, False
+    _CDP_UNREACHABLE_UNTIL[port] = time.monotonic() + _CDP_UNREACHABLE_COOLDOWN_S
+    return False, True
+
+
+def reset_cdp_probe_cache(cdp_url: str | None = None) -> None:
+    if cdp_url is None:
+        _CDP_UNREACHABLE_UNTIL.clear()
+    else:
+        _CDP_UNREACHABLE_UNTIL.pop(_cdp_port(cdp_url), None)
 CDP_LEASE_DEFAULT_S = 60.0
 CDP_LEASE_MAX_S = 300.0
 _CDP_TOUCH_RE = re.compile(
@@ -458,6 +500,14 @@ def _evict_hung_zombie_pages(cdp_url: str) -> list[str]:
 
 async def _connect_cdp(playwright: Any, cdp_url: str, launch_edge: bool):
     port = _cdp_port(cdp_url)
+    if not launch_edge:
+        if not await asyncio.to_thread(is_cdp_port_open, cdp_url):
+            _CDP_UNREACHABLE_UNTIL[port] = time.monotonic() + _CDP_UNREACHABLE_COOLDOWN_S
+            raise ToolError(
+                f"无法连接隔离 Edge ({cdp_url})：端口 {port} 未监听 (cdp_unavailable)，"
+                f"请先以 --remote-debugging-port={port} 启动隔离 Edge，或传 LaunchEdge=true。"
+            )
+        _CDP_UNREACHABLE_UNTIL.pop(port, None)
     try:
         return await playwright.chromium.connect_over_cdp(cdp_url, timeout=15000)
     except Exception as first_exc:
@@ -862,10 +912,12 @@ async def _ego_browser_act(ctx: AppContext, args: dict) -> list[dict]:
 const markers = PAYLOAD.captchaMarkers;
 const checkCaptcha = async (pg) => {
   try {
-    const title = await pg.title();
-    const url = await pg.url();
-    const body = await pg.evaluate(() => (document.body && document.body.innerText ? document.body.innerText.slice(0, 2000) : ""));
-    const hay = `${title}\n${url}\n${body}`.toLowerCase();
+    const info = await pg.evaluate(() => ({
+      title: document.title || "",
+      url: location.href || "",
+      body: (document.body && document.body.innerText ? document.body.innerText.slice(0, 2000) : ""),
+    }));
+    const hay = `${info.title}\n${info.url}\n${info.body}`.toLowerCase();
     for (const m of markers) {
       if (hay.includes(m)) return m;
     }
@@ -903,7 +955,17 @@ let finished = false;
 let handedOff = false;
 let captchaHit = null;
 
+if (PAYLOAD.steps.length > 0 && !["goto", "new_tab", "finish", "hand_off"].includes(PAYLOAD.steps[0].action)) {
+  const initHit = await checkCaptcha(page);
+  if (initHit) {
+    await task.handOff();
+    captchaHit = initHit;
+    handedOff = true;
+  }
+}
+
 for (const st of PAYLOAD.steps) {
+  if (handedOff || finished) break;
   if (st.action === "finish") {
     await task.finish({ keep: [] });
     logs.push("finished TaskSpace (keep: [])");
@@ -913,13 +975,6 @@ for (const st of PAYLOAD.steps) {
   if (st.action === "hand_off") {
     await task.handOff();
     logs.push("handed off control to user");
-    handedOff = true;
-    break;
-  }
-  const beforeHit = await checkCaptcha(page);
-  if (beforeHit) {
-    await task.handOff();
-    captchaHit = beforeHit;
     handedOff = true;
     break;
   }
@@ -979,12 +1034,20 @@ for (const st of PAYLOAD.steps) {
     logs.push("snapshot:\n" + String(snap || "").slice(0, 8000));
   }
 
-  const afterHit = await checkCaptcha(page);
-  if (afterHit) {
-    await task.handOff();
-    captchaHit = afterHit;
-    handedOff = true;
-    break;
+  if (
+    st.action === "goto" ||
+    st.action === "new_tab" ||
+    st.action === "click" ||
+    st.action === "press" ||
+    (st.action === "fill" && st.pressEnter)
+  ) {
+    const afterHit = await checkCaptcha(page);
+    if (afterHit) {
+      await task.handOff();
+      captchaHit = afterHit;
+      handedOff = true;
+      break;
+    }
   }
 }
 

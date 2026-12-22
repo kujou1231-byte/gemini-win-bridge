@@ -675,6 +675,28 @@ class Dispatcher:
                             and (not waited)
                             and (idx == len(TURN_AUTO_CONTINUE_RETRY_DELAYS_S) - 1)
                         )
+                    if self._auto_continue_fn is None and browser_tools._connect_cdp is browser_tools._ORIG_CONNECT_CDP:
+                        from gwb.tools import gemini_web_tools as _gwt
+
+                        target_cdp = (
+                            cur_cdp
+                            or (_gwt.resolve_chat_cdp_url(cur_cid) if cur_cid else None)
+                            or browser_tools.DEFAULT_CDP_URL
+                        )
+                        reachable, newly_tripped = await asyncio.to_thread(
+                            browser_tools.cdp_port_reachable_cached, target_cdp
+                        )
+                        if not reachable:
+                            if newly_tripped:
+                                self._ctx.audit.add(
+                                    "auto_continue",
+                                    "auto_continue_skip",
+                                    {"chatId": cur_cid, "cdpUrl": target_cdp},
+                                    False,
+                                    "cdp_unavailable",
+                                    event="auto_continue_skip",
+                                )
+                            return
                     res = await fn(self._ctx, delay_s=delay, **call_kwargs)
                     if isinstance(res, dict) and res.get("sent"):
                         st.hops += 1
@@ -692,6 +714,7 @@ class Dispatcher:
                         "awaiting_user_permission",
                         "chat_id_required_unmatched",
                         "cdp_port_mismatch",
+                        "cdp_unavailable",
                     ) or (
                         isinstance(skipped, str) and skipped.startswith(("captcha:", "risk:", "not_logged_in"))
                     ):
@@ -861,6 +884,14 @@ class Dispatcher:
         if (
             self._turn_calls >= TURN_AUTO_CONTINUE_AT or is_running_exec
         ) and self._auto_hops < TURN_AUTO_CONTINUE_MAX_HOPS:
+            if self._auto_continue_fn is None and browser_tools._connect_cdp is browser_tools._ORIG_CONNECT_CDP:
+                target_cdp = (
+                    self._cur.cdp_url
+                    or (gemini_web_tools.resolve_chat_cdp_url(self._cur.chat_id) if self._cur.chat_id else None)
+                    or browser_tools.DEFAULT_CDP_URL
+                )
+                if browser_tools.is_cdp_port_cooling_down(target_cdp):
+                    return
             self._schedule_auto_continue()
 
     async def call(

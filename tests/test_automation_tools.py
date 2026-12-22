@@ -210,3 +210,87 @@ async def test_run_ego_script_parses_result_from_stderr(tmp_path, monkeypatch):
     res = await browser_tools._run_ego_script('_emit({ ok: true });', {})
     assert res["ok"] is True
     assert res["mode"] == "list_spaces"
+
+
+async def test_ego_browser_act_batches_steps_in_single_subprocess_and_single_eval_captcha(ws, tmp_path, monkeypatch):
+    ego_calls = []
+
+    async def fake_run_ego(js_body, payload, timeout_s=90):
+        ego_calls.append({"js": js_body, "payload": payload, "timeout_s": timeout_s})
+        return {
+            "ok": True,
+            "logs": ["navigated", "filled", "clicked", "read_text"],
+            "finished": False,
+            "handedOff": False,
+            "captchaHit": None,
+            "shotSaved": False,
+        }
+
+    monkeypatch.setattr(browser_tools, "_resolve_ego_browser_exe", lambda: r"C:\fake\ego-browser.exe")
+    monkeypatch.setattr(browser_tools, "_run_ego_script", fake_run_ego)
+
+    disp = Dispatcher(_make_ctx(ws, tmp_path), HANDLERS)
+    blocks, err = await disp.call(
+        "browser_act",
+        {
+            "SpaceName": "batch-demo",
+            "CaptureAfter": False,
+            "Steps": [
+                {"Action": "goto", "Url": "https://example.com"},
+                {"Action": "fill", "Selector": "#q", "Text": "hello"},
+                {"Action": "click", "Selector": "button[type=submit]"},
+                {"Action": "read_text", "Selector": "main"},
+            ],
+        },
+    )
+    assert not err, blocks
+    assert len(ego_calls) == 1
+    assert [s["action"] for s in ego_calls[0]["payload"]["steps"]] == ["goto", "fill", "click", "read_text"]
+    js = ego_calls[0]["js"]
+    assert "document.title" in js and "location.href" in js
+    assert "await pg.title()" not in js
+    assert "await pg.url()" not in js
+    assert 'st.action === "fill" && st.pressEnter' in js
+
+
+async def test_cdp_probe_cooldown_stops_auto_continue_polling_without_playwright(ws, tmp_path, monkeypatch):
+    from gwb.tools import gemini_web_tools
+
+    browser_tools.reset_cdp_probe_cache()
+    pw_calls = 0
+
+    def fake_pw():
+        nonlocal pw_calls
+        pw_calls += 1
+        raise AssertionError("async_playwright must not be started when CDP port is closed")
+
+    monkeypatch.setattr(browser_tools, "is_cdp_port_open", lambda _u, timeout_s=0.25: False)
+    monkeypatch.setattr(gemini_web_tools, "async_playwright", fake_pw)
+
+    ctx = _make_ctx(ws, tmp_path)
+    ctx.config.auto_continue_on_turn_limit = True
+    audit = ctx.audit
+
+    async def dummy_handler(_ctx, _args):
+        return [browser_tools.text("ok")]
+
+    disp = Dispatcher(ctx, {"dummy": dummy_handler})
+    try:
+        _, err = await disp.call("dummy", {})
+        assert not err
+        assert disp._auto_task is not None
+        await disp._auto_task
+        assert pw_calls == 0
+
+        entries = [e for e in audit.recent() if e.get("event") == "auto_continue_skip"]
+        assert len(entries) == 1
+        assert entries[0].get("result") == "cdp_unavailable"
+
+        # During cooldown, subsequent tool calls skip scheduling _auto_task altogether.
+        prev_task = disp._auto_task
+        _, err2 = await disp.call("dummy", {})
+        assert not err2
+        assert disp._auto_task is prev_task
+        assert len([e for e in audit.recent() if e.get("event") == "auto_continue_skip"]) == 1
+    finally:
+        browser_tools.reset_cdp_probe_cache()

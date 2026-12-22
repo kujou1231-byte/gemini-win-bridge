@@ -1700,6 +1700,7 @@ async def test_connect_cdp_evicts_hung_zombie_page_and_retries(monkeypatch):
     class FakePW:
         chromium = FakeChromium()
 
+    monkeypatch.setattr(browser_tools, "is_cdp_port_open", lambda *_a, **_kw: True)
     monkeypatch.setattr(browser_tools, "_evict_hung_zombie_pages", lambda _url: ["zombie-1"])
     res = await browser_tools._connect_cdp(FakePW(), "http://127.0.0.1:9222", False)
     assert res == "ok_browser"

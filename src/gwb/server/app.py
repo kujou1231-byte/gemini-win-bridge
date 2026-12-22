@@ -77,10 +77,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "read_file",
         "description": (
-            "Read a file. Lines come back numbered ('<line>\\t<text>'); when a "
+            "Read one file. Lines come back numbered ('<line>\\t<text>'); when a "
             "limit cuts the output short, the tail explains how to continue "
             "with StartLine/EndLine/ByteOffset. Small images are inlined as "
-            "image content."
+            "image content. For multiple files, use read_files or batch in 1 execute."
         ),
         "input_schema": {
             "type": "object",
@@ -123,7 +123,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "edit_file",
-        "description": "Replace exact Target text in a file with Replacement.",
+        "description": "Replace exact Target text in a file with Replacement. For multiple edits/files, use apply_patch or batch in 1 execute.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -512,7 +512,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "browser_act",
-        "description": "Automate browser via ego lite (ego-browser) by default (goto, new_tab, click, fill, upload_file, press, wait, read_text, snapshot, hand_off, finish). Calls task.handOff() on CAPTCHA; falls back to CDP only when CdpUrl is explicit.",
+        "description": "Automate browser via ego lite (ego-browser) by default (goto, new_tab, click, fill, upload_file, press, wait, read_text, snapshot, hand_off, finish). Prefer batching sequential actions in Steps (e.g. goto -> wait -> fill -> click -> read_text/snapshot) into 1 call to avoid ego-browser subprocess cold starts; set CaptureAfter=false when screenshot is unneeded. Calls task.handOff() on CAPTCHA; falls back to CDP only when CdpUrl is explicit.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -916,8 +916,8 @@ INSTRUCTIONS: dict[str, str] = {
         "and correct the memory with memory_update rather than editing files from stale memory.\n"
         "\n"
         "How to work:\n"
-        "- Web Gemini caps tool round-trips per turn: whenever a task needs >2 read/search/edit/command "
-        "steps, batch them into 1 execute call (up to 500 tool calls; only tools/json/print are injected, "
+        "- Web Gemini caps tool round-trips per turn: whenever a task needs >=2 read/search/edit/command "
+        "steps, batch them into 1 execute call (read_files for multiple files; up to 500 tool calls; only tools/json/print are injected, "
         "no import/def) or 1 autopilot_run call (up to 200 steps; use autopilot_run to chain write_file + "
         "run_command when writing and running scripts that use import). Near the turn limit, you can also "
         "call gemini_web_agents(Action='auto_continue') to schedule an automatic follow-up (after tool calls stop "
@@ -941,6 +941,7 @@ INSTRUCTIONS: dict[str, str] = {
         "Before the first browser action in a new session or after compaction, run `ego-browser skill` and follow its API "
         "(it is not Playwright; use full absolute file paths inside ego-browser scripts). "
         "Follow one-goal-one-space, never close `(user)` tabs, and call `task.finish({{ keep: [] }})` in a new round when done. "
+        "Batch sequential web actions into a single `browser_act(Steps=[...])` or one `ego-browser nodejs` script to avoid per-step subprocess cold starts. "
         "On login walls or CAPTCHAs call `task.handOff()`; NEVER run `Network.clearBrowserCookies`, "
         "`Network.clearBrowserCache`, or `Storage.clearCookies` without `browserContextId` "
         "(only `Storage.clearDataForOrigin` or single `Network.deleteCookies`). "
@@ -988,8 +989,8 @@ INSTRUCTIONS: dict[str, str] = {
         "4. 记忆与当前文件内容冲突时,以文件内容为准,并在 memory_update 中修正记忆,不要按过期记忆改文件。\n"
         "\n"
         "工作方式：\n"
-        "- 网页端 Gemini 对单轮工具调用次数有硬上限：凡需 >2 步读/搜/改/命令，必须合并为 1 次 execute"
-        "（单次最多 500 次 await tools.<name>({{...}})，仅预注入 tools/json/print，禁用 import/def）"
+        "- 网页端 Gemini 对单轮工具调用次数有硬上限：凡需 >=2 步读/搜/改/命令，一律合并为 1 次 execute"
+        "（读多文件用 read_files；单次最多 500 次 await tools.<name>({{...}})，仅预注入 tools/json/print，禁用 import/def）"
         "或 1 次 autopilot_run（单次最多 200 步；写并运行含 import 的脚本时用 autopilot_run 串联 write_file + run_command）；"
         "临近上限时可调 gemini_web_agents(Action='auto_continue') 预约自动续跑（每轮停止后本地也会自动防抖检测并续跑；"
         "对话开在软件或任意浏览器都能续，用户不需要在 9222 Edge 里打开对话）。被截断时写清进度后直接停下，不要让用户回复“继续”。\n"
@@ -1008,6 +1009,7 @@ INSTRUCTIONS: dict[str, str] = {
         "或 `ego-browser nodejs` 执行。严禁私自启动独立 Playwright / Puppeteer / Selenium / Chrome 实例，也不要碰用户日常 Edge 窗口。"
         "每次新会话或上下文压缩后，首个浏览器动作前先运行 `ego-browser skill` 并严格按其 API 操作（它不是 Playwright，脚本内所有文件路径一律写完整绝对路径）。"
         "遵循「一目标一 Space」，严禁关闭标记为 `(user)` 的用户标签页；每个目标完成后必须在新一轮调用 `task.finish({{ keep: [] }})` 关闭临时 TaskSpace。"
+        "连续网页动作必须合并进单次 `browser_act(Steps=[...])` 或单次 `ego-browser nodejs` 脚本，避免每步冷启动子进程。"
         "遇登录或验证码调用 `task.handOff()` 交给用户处理；严禁调用 `Network.clearBrowserCookies`、`Network.clearBrowserCache` 或无 `browserContextId` 的 `Storage.clearCookies`"
         "（单站清理仅允许 `Storage.clearDataForOrigin` 或单条 `Network.deleteCookies`）。"
         "桌面操作用 desktop_snapshot/desktop_act，优先通过 Steps 数组批量执行；定时任务用 schedule_task（仅限 gwb-job-* 命名空间）。\n"
