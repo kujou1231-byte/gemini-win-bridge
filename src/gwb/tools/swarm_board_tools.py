@@ -24,6 +24,12 @@ DEFAULT_MAX_TURNS = 8
 MAX_TURNS_LIMIT = 20
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 _MENTION_RE = re.compile(r"@([A-Za-z0-9_-]{1,32})")
+_CONSENSUS_RE = re.compile(r"(?im)^\s*\[CONSENSUS\]\s*(?:$|[。！!.,:：\s-].*$)")
+
+
+def _has_consensus_marker(reply: str) -> bool:
+    """Match [CONSENSUS] only as a line-leading or standalone marker."""
+    return bool(_CONSENSUS_RE.search(reply or ""))
 
 _SWARMS: dict[str, dict[str, Any]] = {}
 _STOP_EVENTS: dict[str, asyncio.Event] = {}
@@ -308,7 +314,7 @@ async def _step_once(ctx: AppContext, state: dict[str, Any]) -> tuple[bool, dict
     member["turns"] = int(member.get("turns") or 0) + 1
     state["turns"] = int(state.get("turns") or 0) + 1
 
-    consensus = "[CONSENSUS]" in reply.upper() or "coordinator" in (posted.get("mentions") or [])
+    consensus = _has_consensus_marker(reply) or "coordinator" in (posted.get("mentions") or [])
     if not consensus:
         _enqueue_mentions(state, posted.get("mentions") or [])
     else:

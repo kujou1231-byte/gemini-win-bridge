@@ -463,10 +463,25 @@ async function activateMcpChip(page, connectorName) {
   if (init.hasChip) return true;
   const panelSel = '.at-mentions-v2-panel, [class*="at-mention"], .cdk-overlay-pane mat-option, .cdk-overlay-pane [role="listbox"], .cdk-overlay-pane [role="menu"]';
   const optSel = 'button.at-mentions-v2-item, .at-mentions-v2-panel [role="menuitem"], .cdk-overlay-pane [role="menuitem"], mat-option, [role="option"], .cdk-overlay-pane button, .cdk-overlay-pane [role="listitem"]';
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     await focusAndClearEditor(page, 'css=[data-gwb-ego-editor="1"]', "");
+    await page.click('css=[data-gwb-ego-editor="1"]').catch(() => {});
     await page.focus('css=[data-gwb-ego-editor="1"]').catch(() => {});
-    await page.keyboard.type("@", { delay: 35 });
+    if (attempt === 2) {
+      await page.keyboard.insertText("@");
+      await page.evaluate(() => {
+        const el = document.querySelector('[data-gwb-ego-editor="1"]');
+        if (!el) return false;
+        try {
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, data: "@", inputType: "insertText" }));
+        } catch (_e) {
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+        return true;
+      });
+    } else {
+      await page.keyboard.type("@", { delay: 35 });
+    }
     const panelDeadline = Date.now() + 2500;
     let panelSeen = false;
     while (Date.now() < panelDeadline) {
@@ -479,22 +494,27 @@ async function activateMcpChip(page, connectorName) {
       continue;
     }
     await page.keyboard.type("Gemini Win", { delay: 25 });
-    await _sleep(300);
-    const hit = await page.evaluate(({ oSel, name }) => {
-      for (const el of document.querySelectorAll(oSel)) {
-        const txt = String(el.innerText || "").trim();
-        if (!txt.toLowerCase().includes(name.toLowerCase())) continue;
-        const st = window.getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        if (!st || st.display === "none" || st.visibility === "hidden" || r.width === 0 || r.height === 0) continue;
-        if (String(el.getAttribute("aria-disabled") || "").toLowerCase() === "true") {
-          return { disabled: true };
+    let hit = { found: false };
+    const optDeadline = Date.now() + 1800;
+    while (Date.now() < optDeadline) {
+      await _sleep(200);
+      hit = await page.evaluate(({ oSel, name }) => {
+        for (const el of document.querySelectorAll(oSel)) {
+          const txt = String(el.innerText || "").trim();
+          if (!txt.toLowerCase().includes(name.toLowerCase())) continue;
+          const st = window.getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          if (!st || st.display === "none" || st.visibility === "hidden" || r.width === 0 || r.height === 0) continue;
+          if (String(el.getAttribute("aria-disabled") || "").toLowerCase() === "true") {
+            return { disabled: true };
+          }
+          el.click();
+          return { clicked: true };
         }
-        el.click();
-        return { clicked: true };
-      }
-      return { found: false };
-    }, { oSel: optSel, name: connectorName });
+        return { found: false };
+      }, { oSel: optSel, name: connectorName });
+      if (hit && (hit.disabled || hit.clicked)) break;
+    }
     if (hit && hit.disabled) {
       await page.keyboard.press("Escape").catch(() => {});
       await focusAndClearEditor(page, 'css=[data-gwb-ego-editor="1"]', "");
