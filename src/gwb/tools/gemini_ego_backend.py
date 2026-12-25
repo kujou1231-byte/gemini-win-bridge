@@ -387,7 +387,7 @@ async function focusAndClearEditor(page, editorSel, keepChipName = "") {
           rootChip = rootChip.parentElement;
         }
         const kept = rootChip.cloneNode(true);
-        el.innerHTML = "";
+        el.replaceChildren();
         const p = document.createElement("p");
         p.appendChild(kept);
         const sp = document.createTextNode(" ");
@@ -418,7 +418,9 @@ async function focusAndClearEditor(page, editorSel, keepChipName = "") {
         document.execCommand("delete", false, null);
       } catch (_e) {}
       if (String(el.innerText || el.textContent || "").trim().length > 0) {
-        el.innerHTML = "<p><br></p>";
+        const p = document.createElement("p");
+        p.appendChild(document.createElement("br"));
+        el.replaceChildren(p);
       }
       el.dispatchEvent(new Event("input", { bubbles: true }));
     }
