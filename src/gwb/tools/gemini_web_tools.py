@@ -835,7 +835,7 @@ async def _strip_draft_preserving_single_mcp_chip(page: Page, box: Any) -> bool:
                 rootChip = rootChip.parentElement;
             }
             const kept = rootChip.cloneNode(true);
-            el.innerHTML = '';
+            el.replaceChildren();
             const p = document.createElement('p');
             p.appendChild(kept);
             const trailingSpace = document.createTextNode(' ');
@@ -920,7 +920,9 @@ async def _safe_focus_and_clear_editor(
                     document.execCommand('delete', false, null);
                 } catch (_e) {}
                 if (String(el.innerText || el.textContent || '').trim().length > 0) {
-                    el.innerHTML = '<p><br></p>';
+                    const _p = document.createElement('p');
+                    _p.appendChild(document.createElement('br'));
+                    el.replaceChildren(_p);
                 }
                 try {
                     el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));

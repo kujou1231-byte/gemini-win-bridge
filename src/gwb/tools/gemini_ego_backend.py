@@ -612,7 +612,8 @@ async function sendPromptOnPage(page, task, opts, cfg) {
     await _sleep(200);
   }
   if (!clickedSend) {
-    await page.keyboard.press("Enter");
+    await page.keyboard.press("Control+Enter");
+    await _sleep(300);
   }
 
   const headProbe = finalPrompt.replace(/@?\s*Gemini\s+Win\s+Bridge/gi, "").trim().slice(0, 12);
@@ -641,7 +642,24 @@ async function sendPromptOnPage(page, task, opts, cfg) {
       submitted = true;
       break;
     }
-    if (tick === 4) {
+    if (tick === 2) {
+      const retryClicked = await page.evaluate((sels) => {
+        for (const sel of sels) {
+          for (const el of document.querySelectorAll(sel)) {
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            if (!st || st.display === "none" || st.visibility === "hidden" || r.width === 0 || r.height === 0) continue;
+            if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
+            el.click();
+            return true;
+          }
+        }
+        return false;
+      }, cfg.sendSelectors);
+      if (!retryClicked) {
+        await page.keyboard.press("Control+Enter").catch(() => {});
+      }
+    } else if (tick === 5) {
       await page.keyboard.press("Enter").catch(() => {});
     }
   }
@@ -1123,6 +1141,7 @@ const sent = await sendPromptOnPage(page, task, {
 if (sent.issue) {
   _emit({ ok: true, issue: sent.issue });
 } else {
+  if (!sent.submitted) throw new Error("Prompt was not submitted in Gemini input box");
   const waited = await waitResponseStable(page, task, sent.prevCount, sent.prevText, PAYLOAD.timeoutMs, PAYLOAD.cfg);
   if (waited.issue) {
     _emit({ ok: true, issue: waited.issue });
@@ -1393,6 +1412,9 @@ try {
       return { role: item.tk.role, issue: item.sent.issue, reply: `[ERROR: ${item.sent.issue}]`, chatId: "", url: await item.pg.url(), title: "", deleted: false, tabIndex: item.tabIndex };
     }
     try {
+      if (!item.sent.submitted) {
+        return { role: item.tk.role, issue: null, reply: "[ERROR: Prompt was not submitted in Gemini input box]", chatId: "", url: await item.pg.url(), title: "", deleted: false, tabIndex: item.tabIndex };
+      }
       const waited = await waitResponseStable(item.pg, task, item.sent.prevCount, item.sent.prevText, PAYLOAD.timeoutMs, PAYLOAD.cfg);
       if (waited.issue) {
         return { role: item.tk.role, issue: waited.issue, reply: `[ERROR: ${waited.issue}]`, chatId: "", url: await item.pg.url(), title: "", deleted: false, tabIndex: item.tabIndex };
@@ -1505,6 +1527,7 @@ const sent = await sendPromptOnPage(page, task, {
 if (sent.issue) {
   _emit({ ok: true, issue: sent.issue });
 } else {
+  if (!sent.submitted) throw new Error("Prompt was not submitted in Gemini input box");
   const waited = await waitResponseStable(page, task, sent.prevCount, sent.prevText, PAYLOAD.timeoutMs, PAYLOAD.cfg);
   if (waited.issue) {
     _emit({ ok: true, issue: waited.issue });

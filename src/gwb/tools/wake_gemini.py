@@ -1283,7 +1283,9 @@ async def _clear_stale_editor_draft(page: Any, gw: Any | None = None) -> int:
                             const prev = (el.innerText || el.textContent || '').trim().length;
                             if (prev > 0) {
                                 el.focus();
-                                el.innerHTML = '<p><br></p>';
+                                const _p = document.createElement('p');
+                                _p.appendChild(document.createElement('br'));
+                                el.replaceChildren(_p);
                                 el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
                                 removed = Math.max(removed, prev);
                             }

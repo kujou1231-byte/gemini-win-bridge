@@ -394,3 +394,15 @@ async def test_other_orchestration_tools_default_to_ego_space_and_empty_cdp(ws, 
     assert wt_res["spaceName"] == "wt-space"
     assert seen_wt[0]["cdp_url"] == ""
     assert seen_wt[0]["space_name"] == "wt-space"
+
+
+def test_ego_send_fail_fast_and_no_editor_innerhtml():
+    root = Path(__file__).resolve().parent.parent
+    ego_src = (root / "src" / "gwb" / "tools" / "gemini_ego_backend.py").read_text(encoding="utf-8")
+    assert 'press("Control+Enter")' in ego_src
+    assert ego_src.count("!sent.submitted") >= 3
+    assert "!item.sent.submitted" in ego_src
+
+    for rel in ("src/gwb/tools/gemini_web_tools.py", "src/gwb/tools/wake_gemini.py"):
+        src = (root / rel).read_text(encoding="utf-8")
+        assert "el.innerHTML =" not in src, f"Unexpected el.innerHTML assignment left in {rel}"
