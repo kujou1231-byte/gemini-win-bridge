@@ -156,8 +156,9 @@ async def _execute_goal_loop(
     refresh_every = int(state["refreshEveryRounds"])
     stagnation_limit = int(state["stagnationLimit"])
     delete_old = bool(state["deleteOldOnRefresh"])
-    cdp_url = str(state["cdpUrl"])
-    launch_edge = bool(state["launchEdge"])
+    cdp_url = str(state.get("cdpUrl") or "").strip()
+    launch_edge = bool(state.get("launchEdge", False))
+    space_name = str(state.get("spaceName") or browser_tools.EGO_DEFAULT_SPACE).strip() or browser_tools.EGO_DEFAULT_SPACE
 
     last_fp = ""
     stagnant = 0
@@ -211,7 +212,12 @@ async def _execute_goal_loop(
                 if delete_old and old_cid:
                     try:
                         await gemini_web_tools._handle_cleanup(
-                            {"CloseExtraTabs": True, "DeleteChats": True, "ChatIds": [old_cid]},
+                            {
+                                "SpaceName": space_name,
+                                "CloseExtraTabs": True,
+                                "DeleteChats": True,
+                                "ChatIds": [old_cid],
+                            },
                             cdp_url,
                             launch_edge,
                         )
@@ -243,6 +249,7 @@ async def _execute_goal_loop(
                     mark_as_main=bool(state.get("isMainChat") and state.get("activeChatId") == state.get("targetChatId")),
                     cdp_url=cdp_url,
                     launch_edge=launch_edge,
+                    space_name=space_name,
                 )
             except Exception as exc:
                 if is_transient_web_error(exc):
@@ -420,7 +427,8 @@ async def _handle_goal_loop(ctx: AppContext, args: dict) -> list[dict]:
         "stagnationLimit": stagnation_limit,
         "deleteOldOnRefresh": opt_bool(args, "DeleteOldOnRefresh", False),
         "notifyOnDone": opt_bool(args, "NotifyOnDone", True),
-        "cdpUrl": str(args.get("CdpUrl") or browser_tools.DEFAULT_CDP_URL).strip(),
+        "spaceName": str(args.get("SpaceName") or browser_tools.EGO_DEFAULT_SPACE).strip() or browser_tools.EGO_DEFAULT_SPACE,
+        "cdpUrl": str(args.get("CdpUrl") or "").strip(),
         "launchEdge": opt_bool(args, "LaunchEdge", False),
         "status": "running",
         "startedAt": time.time(),

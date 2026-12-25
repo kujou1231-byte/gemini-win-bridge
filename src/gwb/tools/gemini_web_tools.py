@@ -1,4 +1,4 @@
-"""Parallel Gemini Web Agent orchestration over isolated Edge CDP tabs."""
+"""Parallel Gemini Web Agent orchestration (ego-browser TaskSpace by default, Edge CDP on explicit CdpUrl)."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ from gwb.tools.gemini_auto_continue import (  # noqa: F401
     _should_auto_continue_reply,
     trigger_auto_continue,
 )
+_ORIG_TRIGGER_AUTO_CONTINUE = trigger_auto_continue
 from gwb.tools.gemini_mailbox import (  # noqa: F401
     _CHAT_ID_RE,
     MAILBOX_LOCK,
@@ -224,6 +225,26 @@ def _validate_alpha_cdp_url(cdp_url: str) -> int:
             f"Alpha supervisor strictly requires local Edge CDP port 9223 (never fallback to 9222), got {cdp_url!r}"
         )
     return ALPHA_CDP_PORT
+
+
+def _resolve_space_name(
+    raw_space_name: Any, default: str = browser_tools.EGO_DEFAULT_SPACE
+) -> str:
+    cleaned = str(raw_space_name or "").strip()
+    return cleaned or default
+
+
+def _use_ego_backend(raw_cdp_url: str | None = None, *, chat_id: str | None = None) -> bool:
+    """Use ego-browser by default unless explicit CdpUrl, Alpha 9223 binding, or CDP mock is active."""
+    if str(raw_cdp_url or "").strip():
+        return False
+    if chat_id:
+        bound = resolve_chat_cdp_url(chat_id)
+        if bound and _is_alpha_cdp_url(bound):
+            return False
+    if browser_tools._connect_cdp is not browser_tools._ORIG_CONNECT_CDP:
+        return False
+    return browser_tools._resolve_ego_browser_exe() is not None
 
 
 def _resolve_agent_cdp_url(raw_cdp_url: str, *, chat_id: str | None = None) -> str:
@@ -2196,7 +2217,14 @@ async def _wait_last_response_text(
     return last_seen[1] if last_seen else ""
 
 
-async def _handle_inspect(cdp_url: str, launch_edge: bool) -> list[dict]:
+async def _handle_inspect(
+    cdp_url: str, launch_edge: bool, *, space_name: str | None = None
+) -> list[dict]:
+    if _use_ego_backend(cdp_url):
+        from gwb.tools import gemini_ego_backend
+
+        return await gemini_ego_backend.ego_inspect(_resolve_space_name(space_name))
+    cdp_url = _resolve_agent_cdp_url(cdp_url)
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
             browser = await _connect_cdp_strict(p, cdp_url, launch_edge)
@@ -2294,12 +2322,32 @@ async def send_and_collect_on_chat(
     task_mode: bool | None = None,
     mark_as_main: bool = False,
     close_extra_tabs: bool = False,
-    cdp_url: str = browser_tools.DEFAULT_CDP_URL,
+    cdp_url: str = "",
     launch_edge: bool = False,
+    space_name: str | None = None,
 ) -> dict[str, Any]:
-    """Single-tab send+collect under per-port CDP lock, with one reload self-heal on hang."""
+    """Single-tab send+collect (ego-browser by default; per-port CDP lock when CdpUrl is explicit)."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise ToolError("prompt is required")
+    if _use_ego_backend(cdp_url, chat_id=chat_id):
+        from gwb.tools import gemini_ego_backend
+
+        return await gemini_ego_backend.ego_send_and_collect_on_chat(
+            prompt,
+            chat_id=chat_id,
+            parent_session=parent_session,
+            role=role,
+            files=files,
+            timeout_s=timeout_s,
+            auto_rename=auto_rename,
+            delete_after=delete_after,
+            enable_mcp=enable_mcp,
+            require_mcp_chip=require_mcp_chip,
+            task_mode=task_mode,
+            mark_as_main=mark_as_main,
+            close_extra_tabs=close_extra_tabs,
+            space_name=_resolve_space_name(space_name),
+        )
     cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
     effective_task_mode = _resolve_alpha_task_mode(
         cdp_url, new_chat=not chat_id, task_mode=task_mode
@@ -2423,8 +2471,9 @@ async def enqueue_and_flush_main_chat(
     sender: str,
     body: str,
     *,
-    cdp_url: str = browser_tools.DEFAULT_CDP_URL,
+    cdp_url: str = "",
     launch_edge: bool = False,
+    space_name: str | None = None,
     mark_as_main: bool = True,
     enable_mcp: bool = True,
     require_mcp_chip: bool | None = None,
@@ -2436,6 +2485,21 @@ async def enqueue_and_flush_main_chat(
     if not chat_id or not body.strip():
         raise ToolError("chat_id and non-empty body are required")
     must_chip = bool(enable_mcp) if require_mcp_chip is None else (bool(enable_mcp) and bool(require_mcp_chip))
+    if _use_ego_backend(cdp_url, chat_id=chat_id):
+        from gwb.tools import gemini_ego_backend
+
+        return await gemini_ego_backend.ego_enqueue_and_flush_main_chat(
+            chat_id,
+            sender,
+            body,
+            space_name=_resolve_space_name(space_name),
+            mark_as_main=mark_as_main,
+            enable_mcp=enable_mcp,
+            require_mcp_chip=must_chip,
+            close_extra_tabs=close_extra_tabs,
+            wait_reply=wait_reply,
+            timeout_s=timeout_s,
+        )
     cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
@@ -2550,6 +2614,11 @@ async def enqueue_and_flush_main_chat(
 
 
 async def _handle_run_parallel(args: dict, cdp_url: str, launch_edge: bool) -> list[dict]:
+    if _use_ego_backend(cdp_url):
+        from gwb.tools import gemini_ego_backend
+
+        return await gemini_ego_backend.ego_run_parallel(args, _resolve_space_name(args.get("SpaceName")))
+    cdp_url = _resolve_agent_cdp_url(cdp_url)
     tasks = _validate_tasks(args.get("Tasks"))
     timeout_s = opt_int(args, "TimeoutSec", 180) or 180
     if not 20 <= timeout_s <= 600:
@@ -2707,6 +2776,10 @@ async def _handle_followup(args: dict, cdp_url: str, launch_edge: bool) -> list[
     cleanup_extra_tabs = opt_bool(args, "CleanupExtraTabs", False)
     enable_mcp = opt_bool(args, "EnableMcp", True)
     task_mode = opt_bool(args, "TaskMode", False) if args.get("TaskMode") is not None else None
+    if _use_ego_backend(cdp_url, chat_id=chat_id):
+        from gwb.tools import gemini_ego_backend
+
+        return await gemini_ego_backend.ego_followup(args, _resolve_space_name(args.get("SpaceName")))
     cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
     effective_task_mode = _resolve_alpha_task_mode(
         cdp_url, new_chat=False, task_mode=task_mode
@@ -2765,6 +2838,10 @@ async def _handle_switch(args: dict, cdp_url: str, launch_edge: bool) -> list[di
 
     if not new_chat and not chat_id and not target_url:
         raise ToolError("Action=switch requires ChatId, Url, or NewChat=true")
+    if _use_ego_backend(cdp_url, chat_id=chat_id):
+        from gwb.tools import gemini_ego_backend
+
+        return await gemini_ego_backend.ego_switch(args, _resolve_space_name(args.get("SpaceName")))
     cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
 
     async with browser_tools.cdp_lock_for(cdp_url):
@@ -2801,6 +2878,11 @@ async def _handle_switch(args: dict, cdp_url: str, launch_edge: bool) -> list[di
 
 
 async def _handle_list_sessions(args: dict, cdp_url: str, launch_edge: bool) -> list[dict]:
+    if _use_ego_backend(cdp_url):
+        from gwb.tools import gemini_ego_backend
+
+        return await gemini_ego_backend.ego_list_sessions(args, _resolve_space_name(args.get("SpaceName")))
+    cdp_url = _resolve_agent_cdp_url(cdp_url)
     parent_filter = str(args.get("ParentSession") or "").strip()
     registered = _load_sessions()
     if parent_filter:
@@ -2861,6 +2943,11 @@ async def _handle_cleanup(args: dict, cdp_url: str, launch_edge: bool) -> list[d
         raise ToolError(
             "DeleteChats=true requires ChatIds, MatchSuffix, or OnlyRegistered=true to prevent deleting normal chats"
         )
+    if _use_ego_backend(cdp_url):
+        from gwb.tools import gemini_ego_backend
+
+        return await gemini_ego_backend.ego_cleanup(args, _resolve_space_name(args.get("SpaceName")))
+    cdp_url = _resolve_agent_cdp_url(cdp_url)
 
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
@@ -2918,6 +3005,10 @@ async def _handle_tag_main(args: dict, cdp_url: str, launch_edge: bool) -> list[
     chat_id = str(args.get("ChatId") or "").strip()
     if not chat_id:
         raise ToolError("ChatId is required for Action=tag_main")
+    if _use_ego_backend(cdp_url, chat_id=chat_id):
+        from gwb.tools import gemini_ego_backend
+
+        return await gemini_ego_backend.ego_tag_main(args, _resolve_space_name(args.get("SpaceName")))
     cdp_url = _resolve_agent_cdp_url(cdp_url, chat_id=chat_id)
     async with browser_tools.cdp_lock_for(cdp_url):
         async with async_playwright() as p:
@@ -2950,11 +3041,16 @@ async def _handle_gemini_web_agents(ctx: AppContext, args: dict) -> list[dict]:
     action = str(args.get("Action") or "").strip().lower()
     raw_cdp_url = str(args.get("CdpUrl") or "").strip()
     chat_id = str(args.get("ChatId") or "").strip() or None
-    cdp_url = _resolve_agent_cdp_url(raw_cdp_url, chat_id=chat_id)
+    space_name = _resolve_space_name(args.get("SpaceName"))
+    bound_cdp = resolve_chat_cdp_url(chat_id) if chat_id else None
+    if raw_cdp_url or (bound_cdp and _is_alpha_cdp_url(bound_cdp)):
+        cdp_url = _resolve_agent_cdp_url(raw_cdp_url, chat_id=chat_id)
+    else:
+        cdp_url = ""
     launch_edge = opt_bool(args, "LaunchEdge", False)
 
     if action == "inspect":
-        return await _handle_inspect(cdp_url, launch_edge)
+        return await _handle_inspect(cdp_url, launch_edge, space_name=space_name)
     if action == "list_sessions":
         return await _handle_list_sessions(args, cdp_url, launch_edge)
     if ctx.config.emergency_readonly:
@@ -2970,7 +3066,11 @@ async def _handle_gemini_web_agents(ctx: AppContext, args: dict) -> list[dict]:
     if action == "tag_main":
         return await _handle_tag_main(args, cdp_url, launch_edge)
     if action == "auto_continue":
-        return await _handle_auto_continue(ctx, args, raw_cdp_url or None, launch_edge)
+        if _use_ego_backend(cdp_url, chat_id=chat_id) and trigger_auto_continue is _ORIG_TRIGGER_AUTO_CONTINUE:
+            from gwb.tools import gemini_ego_backend
+
+            return await gemini_ego_backend.ego_handle_auto_continue(ctx, args, space_name)
+        return await _handle_auto_continue(ctx, args, cdp_url or None, launch_edge)
     raise ToolError(
         "Action must be one of: inspect, run_parallel, followup, switch, list_sessions, cleanup, tag_main, auto_continue"
     )

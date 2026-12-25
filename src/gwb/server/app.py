@@ -562,7 +562,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "schedule_task",
-        "description": "Manage Windows Scheduled Tasks (gwb-job-*) including create_wake_gemini.",
+        "description": "Manage Windows Scheduled Tasks (gwb-job-*) including create_wake_gemini (uses ego-browser TaskSpace by default; falls back to Edge CDP only when CdpUrl is explicitly provided).",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -576,7 +576,8 @@ TOOLS: list[dict[str, Any]] = [
                 "ContextCommand": {"type": "string"},
                 "Files": {"type": "array", "items": {"type": "string"}},
                 "ReportDir": {"type": "string"},
-                "CdpUrl": {"type": "string"},
+                "SpaceName": {"type": "string", "description": "Ego TaskSpace name (default gwb-browser)."},
+                "CdpUrl": {"type": "string", "description": "Optional explicit Edge CDP URL; omit to use ego-browser."},
                 "LaunchEdge": {"type": "boolean"},
             },
             "required": ["Action"],
@@ -649,7 +650,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "gemini_web_agents",
-        "description": "Orchestrate Gemini Web Agent chats over Edge CDP (inspect, run_parallel, followup, switch, list_sessions, cleanup, tag_main, auto_continue).",
+        "description": "Orchestrate Gemini Web Agent chats via ego lite (ego-browser) TaskSpace by default (inspect, run_parallel, followup, switch, list_sessions, cleanup, tag_main, auto_continue); falls back to Edge CDP only when CdpUrl is explicitly provided.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -687,7 +688,8 @@ TOOLS: list[dict[str, Any]] = [
                 "ChatIds": {"type": "array", "items": {"type": "string"}},
                 "EnableMcp": {"type": "boolean"},
                 "DelaySec": {"type": "integer"},
-                "CdpUrl": {"type": "string"},
+                "SpaceName": {"type": "string", "description": "Ego TaskSpace name (default gwb-browser)."},
+                "CdpUrl": {"type": "string", "description": "Optional explicit Edge CDP URL; omit to use ego-browser."},
                 "LaunchEdge": {"type": "boolean"},
             },
             "required": ["Action"],
@@ -742,7 +744,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dual_pipeline",
-        "description": "Web-only plan/execute/review pipeline in isolated git_worktree.",
+        "description": "Web-only plan/execute/review pipeline in isolated git_worktree. Uses ego lite (ego-browser) TaskSpace by default; falls back to Edge CDP only when CdpUrl is explicitly provided.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -772,7 +774,8 @@ TOOLS: list[dict[str, Any]] = [
                 "Background": {"type": "boolean"},
                 "PipelineId": {"type": "string"},
                 "CommitMessage": {"type": "string"},
-                "CdpUrl": {"type": "string"},
+                "SpaceName": {"type": "string", "description": "Ego TaskSpace name (default gwb-browser)."},
+                "CdpUrl": {"type": "string", "description": "Optional explicit Edge CDP URL; omit to use ego-browser."},
                 "LaunchEdge": {"type": "boolean"},
             },
             "required": ["Action"],
@@ -780,7 +783,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "goal_loop",
-        "description": "Condition-driven background goal loop with auto session refresh (CooldownSec>=40, default 90).",
+        "description": "Condition-driven background goal loop with auto session refresh (CooldownSec>=40, default 90). Uses ego lite (ego-browser) TaskSpace by default; falls back to Edge CDP only when CdpUrl is explicitly provided.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -801,7 +804,8 @@ TOOLS: list[dict[str, Any]] = [
                 "Background": {"type": "boolean"},
                 "GoalId": {"type": "string"},
                 "EnableMcp": {"type": "boolean"},
-                "CdpUrl": {"type": "string"},
+                "SpaceName": {"type": "string", "description": "Ego TaskSpace name (default gwb-browser)."},
+                "CdpUrl": {"type": "string", "description": "Optional explicit Edge CDP URL; omit to use ego-browser."},
                 "LaunchEdge": {"type": "boolean"},
             },
             "required": ["Action"],
@@ -809,7 +813,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "task_watcher",
-        "description": "Zero-token background watcher pushing callbacks to MainChatId.",
+        "description": "Zero-token background watcher pushing callbacks to MainChatId. Uses ego lite (ego-browser) TaskSpace by default; falls back to Edge CDP only when CdpUrl is explicitly provided.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -831,7 +835,8 @@ TOOLS: list[dict[str, Any]] = [
                 "TimeoutSec": {"type": "integer"},
                 "Background": {"type": "boolean"},
                 "WatcherId": {"type": "string"},
-                "CdpUrl": {"type": "string"},
+                "SpaceName": {"type": "string", "description": "Ego TaskSpace name (default gwb-browser)."},
+                "CdpUrl": {"type": "string", "description": "Optional explicit Edge CDP URL; omit to use ego-browser."},
                 "LaunchEdge": {"type": "boolean"},
             },
             "required": ["Action"],
@@ -839,7 +844,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "swarm_board",
-        "description": "Local shared-board multi-agent workspace (.gwb-swarm/<SwarmId>/) for 2-4 Gemini Web sub-agents.",
+        "description": "Local shared-board multi-agent workspace (.gwb-swarm/<SwarmId>/) for 2-4 Gemini Web sub-agents. Uses ego lite (ego-browser) TaskSpace (default gwb-swarm-<SwarmId>) by default; falls back to Edge CDP only when CdpUrl is explicitly provided. Action=run/step persists overrides for SpaceName, CdpUrl, and LaunchEdge.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -870,7 +875,8 @@ TOOLS: list[dict[str, Any]] = [
                 "Limit": {"type": "integer"},
                 "CloseExtraTabs": {"type": "boolean"},
                 "DeleteChats": {"type": "boolean"},
-                "CdpUrl": {"type": "string"},
+                "SpaceName": {"type": "string", "description": "Ego TaskSpace name (default gwb-swarm-<SwarmId>)."},
+                "CdpUrl": {"type": "string", "description": "Optional explicit Edge CDP URL; omit to use ego-browser."},
                 "LaunchEdge": {"type": "boolean"},
             },
             "required": ["Action"],
@@ -948,7 +954,7 @@ INSTRUCTIONS: dict[str, str] = {
         "For desktop automation, use desktop_snapshot/desktop_act; batch steps and use schedule_task for gwb-job-* tasks.\n"
         "Additional capabilities: rules_skills (read user rules/skills), mcp_bridge (call local MCP "
         "servers), web_fetch (HTTP/loopback fetch), notify_user (Windows Toast / webhook), "
-        "gemini_web_agents (up to 4 parallel Gemini Web agents; pass ParentSession to tag child titles, auto-closes extra tabs, supports single-tab ChatId switch/followup and history cleanup), git_worktree (isolated gwb/* branches), "
+        "gemini_web_agents (up to 4 parallel Gemini Web agents via ego-browser TaskSpace by default, Edge CDP only on explicit CdpUrl; pass ParentSession to tag child titles, auto-closes extra agent tabs, supports single-tab ChatId switch/followup and history cleanup), git_worktree (isolated gwb/* branches), "
         "autopilot_run (single-confirmation up to 200-step local batch execution), dual_pipeline "
         "(zero-API-key web plan/execute/review loop), goal_loop (condition-driven auto-refreshing loop), "
         "task_watcher (zero-token event/task watcher pushing callbacks to MainChatId), swarm_board (shared local board "
@@ -1015,7 +1021,7 @@ INSTRUCTIONS: dict[str, str] = {
         "桌面操作用 desktop_snapshot/desktop_act，优先通过 Steps 数组批量执行；定时任务用 schedule_task（仅限 gwb-job-* 命名空间）。\n"
         "- 扩展能力：rules_skills（读取本地规则与技能）、mcp_bridge（桥接本地其他 MCP）、"
         "web_fetch（抓取网页/内网接口）、notify_user（桌面 Toast/Webhook 推送）、"
-        "gemini_web_agents（在隔离 Edge 中调度网页子 Agent，传 ParentSession 自动给子会话加母会话后缀、默认关闭多余标签、支持单标签页 ChatId 切换续聊与历史清理）、"
+        "gemini_web_agents（默认通过 ego-browser TaskSpace 调度网页子 Agent，仅显式传 CdpUrl 时回退 Edge CDP；传 ParentSession 自动给子会话加母会话后缀、默认关闭多余标签、支持单标签页 ChatId 切换续聊与历史清理）、"
         "git_worktree（独立分支隔离工作区）、autopilot_run（单次确认最多 200 步免弹窗全自动执行）、"
         "dual_pipeline（零 API Key 纯网页双模型规划-执行-审查接力）、schedule_task(create_wake_gemini)（定时主动唤醒新对话）、"
         "goal_loop（条件驱动长循环与自动换新会话）、task_watcher（零 Token 后台/文件/端口监听并主动回推 MainChatId）、"

@@ -72,14 +72,20 @@ def _upsert_session(
     title: str,
     url: str,
     cdp_url: str = "",
+    space_name: str = "",
 ) -> None:
     if not chat_id:
         return
     all_records = _load_sessions()
     prev = next((r for r in all_records if isinstance(r, dict) and r.get("chatId") == chat_id), None)
-    clean_cdp = str(cdp_url or "").strip() or (
-        str(prev.get("cdpUrl") or "").strip() if isinstance(prev, dict) else ""
-    )
+    clean_space = str(space_name or "").strip()
+    raw_cdp = str(cdp_url or "").strip()
+    if raw_cdp:
+        clean_cdp = raw_cdp
+    elif clean_space:
+        clean_cdp = ""
+    else:
+        clean_cdp = str(prev.get("cdpUrl") or "").strip() if isinstance(prev, dict) else ""
     records = [r for r in all_records if not isinstance(r, dict) or r.get("chatId") != chat_id]
     entry: dict[str, Any] = {
         "chatId": chat_id,
@@ -91,6 +97,10 @@ def _upsert_session(
     }
     if clean_cdp:
         entry["cdpUrl"] = clean_cdp
+    if clean_space:
+        entry["spaceName"] = clean_space
+    elif not raw_cdp and isinstance(prev, dict) and str(prev.get("spaceName") or "").strip():
+        entry["spaceName"] = str(prev.get("spaceName") or "").strip()
     records.append(entry)
     _save_sessions(records)
 

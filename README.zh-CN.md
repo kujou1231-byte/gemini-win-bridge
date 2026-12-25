@@ -15,7 +15,7 @@ Windows 原生 MCP 服务：让网页版 / 桌面版 Gemini 读写本地文件�
 ## 功能特性
 
 - **核心文件、检索、命令与 Code Mode**：`read_file`、`write_file`、`edit_file`、`patch_file`、`list_dir`、`read_files`、`project_summary`、`grep_search`、`find_by_name`、`run_command`、`manage_task`、`execute`、`poll_execution`、`cancel_execution`、`server_info`，以及持久化工作区记忆（`memory_read` / `memory_update`）。
-- **单标签页防风控自动化与自动续跑**：在隔离 `9222` Edge 中常驻单个工作页并通过 SPA 内点击切换会话，带租约互斥锁、人机验证（`google.com/sorry`）冷却熔断，以及显式续跑的无锁退避重试。
+- **单标签页防风控自动化与自动续跑**：默认通过 ego lite（`ego-browser`）TaskSpace 调度多 Agent 与编排任务（仅显式传入 `CdpUrl` 时回退到隔离 Edge CDP），通过 SPA 内点击切换会话，带租约互斥锁、人机验证（`google.com/sorry`）冷却熔断，以及显式续跑的无锁退避重试。
 - **全自动编排套件**：`autopilot_run`（本地多步流水线）、`task_watcher`（零 Token 后台事件/任务完成自动回推）、`goal_loop`（条件驱动多轮循环）、`dual_pipeline`（Git worktree 隔离计划/执行/审查）与 `swarm_board`（本地共享公屏多 Agent 协作）。
 - **开发与系统扩展**：`git_worktree`、`checkpoint`、`mcp_bridge`（桥接其他本地 stdio/HTTP MCP 服务）、`browser_inspect`/`browser_act`、`desktop_inspect`/`desktop_act`、`web_fetch`、`notify_user`、`rules_skills` 与 `schedule_task`（Windows 计划任务与定时唤醒）。
 - **工作区白名单 + 敏感路径黑名单**：文件工具只碰配置的工作区根目录，凭据目录（`.ssh`、`.aws` 等）一律拒绝。

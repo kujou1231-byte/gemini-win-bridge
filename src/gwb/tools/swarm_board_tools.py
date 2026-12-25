@@ -1,4 +1,4 @@
-"""Local shared-board multi-agent collaboration (free @mention routing over single Edge CDP tab)."""
+"""Local shared-board multi-agent collaboration (free @mention routing over ego-browser TaskSpace or explicit Edge CDP)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,24 @@ _MENTION_RE = re.compile(r"@([A-Za-z0-9_-]{1,32})")
 
 _SWARMS: dict[str, dict[str, Any]] = {}
 _STOP_EVENTS: dict[str, asyncio.Event] = {}
+
+
+def _default_swarm_space(swarm_id: str) -> str:
+    return f"gwb-swarm-{swarm_id}"
+
+
+def _apply_runtime_browser_overrides(state: dict[str, Any], args: dict) -> None:
+    """Apply explicit runtime browser overrides (LaunchEdge / CdpUrl / SpaceName) onto *state*."""
+    default_space = _default_swarm_space(state["swarmId"])
+    state.setdefault("spaceName", default_space)
+    state.setdefault("cdpUrl", "")
+    state.setdefault("launchEdge", False)
+    if "LaunchEdge" in args and args.get("LaunchEdge") is not None:
+        state["launchEdge"] = opt_bool(args, "LaunchEdge", False)
+    if "CdpUrl" in args and args.get("CdpUrl") is not None:
+        state["cdpUrl"] = str(args.get("CdpUrl") or "").strip()
+    if "SpaceName" in args and args.get("SpaceName") is not None:
+        state["spaceName"] = str(args.get("SpaceName") or "").strip() or default_space
 
 
 def _default_swarms_root() -> Path:
@@ -278,8 +296,9 @@ async def _step_once(ctx: AppContext, state: dict[str, Any]) -> tuple[bool, dict
         auto_rename=True,
         delete_after=False,
         enable_mcp=use_mcp,
-        cdp_url=state["cdpUrl"],
-        launch_edge=bool(state["launchEdge"]),
+        cdp_url=str(state.get("cdpUrl") or "").strip(),
+        launch_edge=bool(state.get("launchEdge", False)),
+        space_name=str(state.get("spaceName") or _default_swarm_space(state["swarmId"])).strip(),
     )
     if res.get("chatId"):
         member["chatId"] = res["chatId"]
@@ -346,8 +365,9 @@ async def _run_swarm_loop(ctx: AppContext, state: dict[str, Any], stop_ev: async
                     main_cid,
                     f"Swarm:{sid}",
                     summary_prompt,
-                    cdp_url=state["cdpUrl"],
-                    launch_edge=bool(state["launchEdge"]),
+                    cdp_url=str(state.get("cdpUrl") or "").strip(),
+                    launch_edge=bool(state.get("launchEdge", False)),
+                    space_name=str(state.get("spaceName") or _default_swarm_space(state["swarmId"])).strip(),
                     mark_as_main=True,
                     enable_mcp=True,
                     require_mcp_chip=True,
@@ -459,7 +479,8 @@ async def _handle_swarm_board(ctx: AppContext, args: dict) -> list[dict]:
             "maxTurns": max_turns,
             "mainChatId": str(args.get("MainChatId") or "").strip() or None,
             "enableMcp": opt_bool(args, "EnableMcp", False),
-            "cdpUrl": str(args.get("CdpUrl") or browser_tools.DEFAULT_CDP_URL).strip(),
+            "spaceName": str(args.get("SpaceName") or _default_swarm_space(raw_sid)).strip() or _default_swarm_space(raw_sid),
+            "cdpUrl": str(args.get("CdpUrl") or "").strip(),
             "launchEdge": opt_bool(args, "LaunchEdge", False),
             "status": "ready",
             "createdAt": time.time(),
@@ -499,7 +520,9 @@ async def _handle_swarm_board(ctx: AppContext, args: dict) -> list[dict]:
         existing_ev = _STOP_EVENTS.get(sid)
         if existing_ev is not None and not existing_ev.is_set():
             raise ToolError(f"Swarm {sid} already has an active run loop")
+        _apply_runtime_browser_overrides(st, args)
         st["status"] = "running"
+        _save_swarm(st)
         keep_going, posted = await _step_once(ctx, st)
         return [
             text(
@@ -527,6 +550,7 @@ async def _handle_swarm_board(ctx: AppContext, args: dict) -> list[dict]:
         existing_ev = _STOP_EVENTS.get(sid)
         if existing_ev is not None and not existing_ev.is_set():
             raise ToolError(f"Swarm {sid} already has an active run loop")
+        _apply_runtime_browser_overrides(st, args)
         st["status"] = "running"
         _save_swarm(st)
         stop_ev = asyncio.Event()
@@ -547,6 +571,9 @@ async def _handle_swarm_board(ctx: AppContext, args: dict) -> list[dict]:
                         {
                             "swarmId": sid,
                             "status": "running",
+                            "spaceName": st["spaceName"],
+                            "cdpUrl": st["cdpUrl"],
+                            "launchEdge": st["launchEdge"],
                             "queue": st["queue"],
                             "boardFile": str(Path(st["boardDir"]) / "board.md"),
                         },
@@ -571,14 +598,30 @@ async def _handle_swarm_board(ctx: AppContext, args: dict) -> list[dict]:
         close_extra = opt_bool(args, "CloseExtraTabs", True)
         delete_chats = opt_bool(args, "DeleteChats", False)
         chat_ids = [m["chatId"] for m in st.get("members") or [] if m.get("chatId")]
+        eff_cdp = (
+            str(args.get("CdpUrl") or "").strip()
+            if "CdpUrl" in args and args.get("CdpUrl") is not None
+            else str(st.get("cdpUrl") or "").strip()
+        )
+        eff_space = (
+            str(args.get("SpaceName") or "").strip() or _default_swarm_space(sid)
+            if "SpaceName" in args and args.get("SpaceName") is not None
+            else str(st.get("spaceName") or _default_swarm_space(sid)).strip()
+        )
+        eff_launch = (
+            opt_bool(args, "LaunchEdge", False)
+            if "LaunchEdge" in args and args.get("LaunchEdge") is not None
+            else bool(st.get("launchEdge", False))
+        )
         res = await gemini_web_tools._handle_cleanup(
             {
+                "SpaceName": eff_space,
                 "CloseExtraTabs": close_extra,
                 "DeleteChats": delete_chats and bool(chat_ids),
                 "ChatIds": chat_ids,
             },
-            str(args.get("CdpUrl") or st.get("cdpUrl") or browser_tools.DEFAULT_CDP_URL),
-            opt_bool(args, "LaunchEdge", False),
+            eff_cdp,
+            eff_launch,
         )
         return [
             text(

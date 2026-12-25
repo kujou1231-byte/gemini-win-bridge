@@ -137,6 +137,17 @@ def cdp_lock_for(cdp_url: str = DEFAULT_CDP_URL) -> _LoopAwareLock:
 
 CDP_PAGE_LOCK = cdp_lock_for(DEFAULT_CDP_URL)
 EGO_TASK_LOCK = _LoopAwareLock()
+_EGO_SPACE_LOCKS: dict[str, _LoopAwareLock] = {EGO_DEFAULT_SPACE: EGO_TASK_LOCK}
+
+
+def ego_lock_for(space_name: str = EGO_DEFAULT_SPACE) -> _LoopAwareLock:
+    """Return the per-TaskSpace _LoopAwareLock for *space_name* (defaults to gwb-browser)."""
+    key = str(space_name or "").strip() or EGO_DEFAULT_SPACE
+    lock = _EGO_SPACE_LOCKS.get(key)
+    if lock is None:
+        lock = _LoopAwareLock()
+        _EGO_SPACE_LOCKS[key] = lock
+    return lock
 _CDP_UNREACHABLE_UNTIL: dict[int, float] = {}
 _CDP_UNREACHABLE_COOLDOWN_S = 180.0
 
@@ -504,8 +515,9 @@ async def _connect_cdp(playwright: Any, cdp_url: str, launch_edge: bool):
         if not await asyncio.to_thread(is_cdp_port_open, cdp_url):
             _CDP_UNREACHABLE_UNTIL[port] = time.monotonic() + _CDP_UNREACHABLE_COOLDOWN_S
             raise ToolError(
-                f"无法连接隔离 Edge ({cdp_url})：端口 {port} 未监听 (cdp_unavailable)，"
-                f"请先以 --remote-debugging-port={port} 启动隔离 Edge，或传 LaunchEdge=true。"
+                f"显式 CDP 模式无法连接隔离 Edge ({cdp_url})：端口 {port} 未监听 (cdp_unavailable)。"
+                f"默认走 ego lite (ego-browser) 无需 Edge 9222，请去掉 CdpUrl 参数；"
+                f"如确需 Edge CDP，请先以 --remote-debugging-port={port} 启动隔离 Edge，或传 LaunchEdge=true。"
             )
         _CDP_UNREACHABLE_UNTIL.pop(port, None)
     try:
@@ -522,7 +534,8 @@ async def _connect_cdp(playwright: Any, cdp_url: str, launch_edge: bool):
                     first_exc = retry_exc
         if not launch_edge:
             raise ToolError(
-                f"无法连接隔离 Edge ({cdp_url})：请先以 --remote-debugging-port={port} 启动隔离 Edge，"
+                f"显式 CDP 模式无法连接隔离 Edge ({cdp_url})：默认走 ego lite (ego-browser) 无需 Edge 9222，"
+                f"请去掉 CdpUrl 参数；如确需 Edge CDP，请先以 --remote-debugging-port={port} 启动隔离 Edge，"
                 "或传 LaunchEdge=true。详情: " + str(first_exc)
             ) from first_exc
     if port != _EGO_ALPHA_ONLY_PORT and _resolve_ego_browser_exe():

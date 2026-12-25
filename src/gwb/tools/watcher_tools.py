@@ -278,8 +278,9 @@ async def _deliver_callback(
 ) -> None:
     mode = state["callbackMode"]
     msg = _build_callback_message(state, payload)
-    cdp_url = str(state["cdpUrl"])
-    launch_edge = bool(state["launchEdge"])
+    cdp_url = str(state.get("cdpUrl") or "").strip()
+    launch_edge = bool(state.get("launchEdge", False))
+    space_name = str(state.get("spaceName") or browser_tools.EGO_DEFAULT_SPACE).strip() or browser_tools.EGO_DEFAULT_SPACE
     main_cid = state.get("mainChatId")
 
     if mode == "toast_only":
@@ -300,6 +301,7 @@ async def _deliver_callback(
                 require_mcp_chip=True,
                 cdp_url=cdp_url,
                 launch_edge=launch_edge,
+                space_name=space_name,
             ),
             cancel_ev,
         )
@@ -323,6 +325,7 @@ async def _deliver_callback(
                 enable_mcp=False,
                 cdp_url=cdp_url,
                 launch_edge=launch_edge,
+                space_name=space_name,
             ),
             cancel_ev,
         )
@@ -336,6 +339,7 @@ async def _deliver_callback(
                     push_msg,
                     cdp_url=cdp_url,
                     launch_edge=launch_edge,
+                    space_name=space_name,
                     mark_as_main=True,
                     enable_mcp=True,
                     require_mcp_chip=True,
@@ -360,6 +364,7 @@ async def _deliver_callback(
                 msg,
                 cdp_url=cdp_url,
                 launch_edge=launch_edge,
+                space_name=space_name,
                 mark_as_main=True,
                 enable_mcp=True,
                 require_mcp_chip=True,
@@ -501,7 +506,8 @@ async def _handle_task_watcher(ctx: AppContext, args: dict) -> list[dict]:
         "failThreshold": fail_threshold,
         "pollIntervalSec": poll_s,
         "timeoutSec": timeout_s,
-        "cdpUrl": str(args.get("CdpUrl") or browser_tools.DEFAULT_CDP_URL).strip(),
+        "spaceName": str(args.get("SpaceName") or browser_tools.EGO_DEFAULT_SPACE).strip() or browser_tools.EGO_DEFAULT_SPACE,
+        "cdpUrl": str(args.get("CdpUrl") or "").strip(),
         "launchEdge": opt_bool(args, "LaunchEdge", False),
         "status": "watching",
         "startedAt": time.time(),

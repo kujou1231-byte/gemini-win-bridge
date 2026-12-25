@@ -1954,7 +1954,7 @@ async def run_wake_job(name: str) -> Path:
 
     is_alpha = _is_alpha_supervisor_job(name, cfg)
     raw_cdp = str(cfg.get("cdpUrl") or "").strip()
-    cdp_url = (raw_cdp or _ALPHA_CDP_URL) if is_alpha else (raw_cdp or browser_tools.DEFAULT_CDP_URL)
+    cdp_url = (raw_cdp or _ALPHA_CDP_URL) if is_alpha else raw_cdp
     launch_edge = bool(cfg.get("launchEdge", True))
 
     if name == "alpha-24h-watchdog" or (is_alpha and bool(cfg.get("alphaBase"))):
@@ -2068,6 +2068,9 @@ async def run_wake_job(name: str) -> Path:
         "CleanupExtraTabs": False,
         "EnableMcp": enable_mcp,
     }
+    raw_space = str(cfg.get("spaceName") or "").strip()
+    if raw_space:
+        parallel_args["SpaceName"] = raw_space
     if is_alpha:
         parallel_args["TaskMode"] = True
     elif "taskMode" in cfg or "TaskMode" in cfg:

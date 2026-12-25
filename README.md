@@ -22,8 +22,9 @@ public base URL), and dangerous commands can be gated by owner approval.
   `grep_search`, `find_by_name`, `run_command`, `manage_task`, `execute`,
   `poll_execution`, `cancel_execution`, `server_info`, plus persistent
   workspace memory (`memory_read` / `memory_update`).
-- **Single-tab anti-CAPTCHA Gemini Web automation & auto-continue** — reuses a
-  single persistent Edge CDP worker tab with in-page SPA switching, lease-based
+- **Single-tab anti-CAPTCHA Gemini Web automation & auto-continue** — defaults
+  to ego lite (`ego-browser`) TaskSpaces (falling back to Edge CDP only when
+  `CdpUrl` is explicitly provided) with in-page SPA switching, lease-based
   driver mutual exclusion, `google.com/sorry` cooldown circuit-breaker, and
   lock-free retry backoff for explicit turn continuation.
 - **Autonomous orchestration** — `autopilot_run` (multi-step local pipelines),

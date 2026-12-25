@@ -183,7 +183,8 @@ def _save_wake_job_config(args: dict, ctx: AppContext | None = None) -> tuple[st
         "contextCommand": str(args.get("ContextCommand") or "").strip() or None,
         "files": clean_files,
         "reportDir": report_dir,
-        "cdpUrl": str(args.get("CdpUrl") or "http://127.0.0.1:9222").strip(),
+        "spaceName": str(args.get("SpaceName") or "").strip() or None,
+        "cdpUrl": str(args.get("CdpUrl") or "").strip(),
         "launchEdge": opt_bool(args, "LaunchEdge", False),
     }
     atomic_write(

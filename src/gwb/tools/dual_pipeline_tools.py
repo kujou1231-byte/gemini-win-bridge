@@ -144,6 +144,7 @@ async def _review_diff_with_web(
     verify_summary: str,
     cdp_url: str,
     launch_edge: bool,
+    space_name: str = browser_tools.EGO_DEFAULT_SPACE,
 ) -> str:
     diff_text = await asyncio.to_thread(
         worktree_tools._diff_worktree,
@@ -159,6 +160,7 @@ async def _review_diff_with_web(
     )
     blocks = await gemini_web_tools._handle_run_parallel(
         {
+            "SpaceName": space_name,
             "Tasks": [{"Role": "Reviewer", "Prompt": prompt}],
             "ParentSession": task_name,
             "TimeoutSec": 180,
@@ -184,6 +186,7 @@ async def _run_pipeline(
     cdp_url: str,
     launch_edge: bool,
     cancel_ev: asyncio.Event,
+    space_name: str = browser_tools.EGO_DEFAULT_SPACE,
 ) -> dict[str, Any]:
     repo_path = state["repoPath"]
     task_name = state["taskName"]
@@ -235,6 +238,7 @@ async def _run_pipeline(
                     prompt = _build_executor_prompt(goal, wt_dir, verify_cmd)
                     blocks = await gemini_web_tools._handle_run_parallel(
                         {
+                            "SpaceName": space_name,
                             "Tasks": [{"Role": f"Executor-{task_name}", "Prompt": prompt}],
                             "ParentSession": task_name,
                             "TimeoutSec": 180,
@@ -262,6 +266,7 @@ async def _run_pipeline(
                     )
                     if exec_chat_id:
                         followup_args: dict[str, Any] = {
+                            "SpaceName": space_name,
                             "ChatId": exec_chat_id,
                             "Prompt": followup_prompt,
                             "TimeoutSec": 180,
@@ -269,6 +274,7 @@ async def _run_pipeline(
                         }
                     elif exec_tab is not None:
                         followup_args = {
+                            "SpaceName": space_name,
                             "TabIndex": exec_tab,
                             "Prompt": followup_prompt,
                             "TimeoutSec": 180,
@@ -322,7 +328,7 @@ async def _run_pipeline(
                 await asyncio.sleep(min_interval_s)
             last_v = state["rounds"][-1]["verifyOutput"] if state["rounds"] else ""
             state["review"] = await _review_diff_with_web(
-                ctx, repo_path, task_name, goal, last_v, cdp_url, launch_edge
+                ctx, repo_path, task_name, goal, last_v, cdp_url, launch_edge, space_name=space_name
             )
     except Exception as exc:
         state["status"] = "failed"
@@ -384,11 +390,31 @@ async def _handle_dual_pipeline(ctx: AppContext, args: dict) -> list[dict]:
         data = _load_pipeline(pid)
         if data is None:
             raise ToolError(f"Unknown PipelineId: {pid!r}")
-        cdp_url = str(args.get("CdpUrl") or browser_tools.DEFAULT_CDP_URL).strip()
-        launch_edge = opt_bool(args, "LaunchEdge", False)
+        cdp_url = (
+            str(args.get("CdpUrl") or "").strip()
+            if "CdpUrl" in args and args.get("CdpUrl") is not None
+            else str(data.get("cdpUrl") or "").strip()
+        )
+        launch_edge = (
+            opt_bool(args, "LaunchEdge", False)
+            if "LaunchEdge" in args and args.get("LaunchEdge") is not None
+            else bool(data.get("launchEdge", False))
+        )
+        space_name = (
+            str(args.get("SpaceName") or "").strip() or browser_tools.EGO_DEFAULT_SPACE
+            if "SpaceName" in args and args.get("SpaceName") is not None
+            else str(data.get("spaceName") or browser_tools.EGO_DEFAULT_SPACE).strip()
+        )
         last_v = data["rounds"][-1]["verifyOutput"] if data.get("rounds") else ""
         verdict = await _review_diff_with_web(
-            ctx, data["repoPath"], data["taskName"], data["goal"], last_v, cdp_url, launch_edge
+            ctx,
+            data["repoPath"],
+            data["taskName"],
+            data["goal"],
+            last_v,
+            cdp_url,
+            launch_edge,
+            space_name=space_name,
         )
         data["review"] = verdict
         _save_pipeline(data)
@@ -422,7 +448,8 @@ async def _handle_dual_pipeline(ctx: AppContext, args: dict) -> list[dict]:
     verify_cmd = str(args.get("VerifyCommand") or "").strip() or None
     review_new_tab = opt_bool(args, "ReviewWithNewTab", False)
     background = opt_bool(args, "Background", True)
-    cdp_url = str(args.get("CdpUrl") or browser_tools.DEFAULT_CDP_URL).strip()
+    space_name = str(args.get("SpaceName") or browser_tools.EGO_DEFAULT_SPACE).strip() or browser_tools.EGO_DEFAULT_SPACE
+    cdp_url = str(args.get("CdpUrl") or "").strip()
     launch_edge = opt_bool(args, "LaunchEdge", False)
 
     pid = f"dp_{uuid.uuid4().hex[:10]}"
@@ -432,6 +459,9 @@ async def _handle_dual_pipeline(ctx: AppContext, args: dict) -> list[dict]:
         "taskName": task_name,
         "goal": goal,
         "executorMode": mode,
+        "spaceName": space_name,
+        "cdpUrl": cdp_url,
+        "launchEdge": launch_edge,
         "status": "running",
         "startedAt": time.time(),
         "rounds": [],
@@ -454,6 +484,7 @@ async def _handle_dual_pipeline(ctx: AppContext, args: dict) -> list[dict]:
                     cdp_url=cdp_url,
                     launch_edge=launch_edge,
                     cancel_ev=cancel_ev,
+                    space_name=space_name,
                 )
             finally:
                 _CANCEL_EVENTS.pop(pid, None)
@@ -466,6 +497,8 @@ async def _handle_dual_pipeline(ctx: AppContext, args: dict) -> list[dict]:
                         "pipelineId": pid,
                         "status": "running",
                         "executorMode": mode,
+                        "spaceName": space_name,
+                        "cdpUrl": cdp_url,
                         "branch": worktree_tools._branch_name(task_name),
                     },
                     ensure_ascii=False,
@@ -486,6 +519,7 @@ async def _handle_dual_pipeline(ctx: AppContext, args: dict) -> list[dict]:
             cdp_url=cdp_url,
             launch_edge=launch_edge,
             cancel_ev=cancel_ev,
+            space_name=space_name,
         )
     finally:
         _CANCEL_EVENTS.pop(pid, None)

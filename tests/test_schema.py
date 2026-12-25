@@ -52,7 +52,7 @@ EXPECTED: dict[str, tuple[list[str], list[str]]] = {
         [],
     ),
     "schedule_task": (
-        ["Action", "Name", "Command", "Schedule", "StartTime", "Modifier", "Prompt", "ContextCommand", "Files", "ReportDir", "CdpUrl", "LaunchEdge"],
+        ["Action", "Name", "Command", "Schedule", "StartTime", "Modifier", "Prompt", "ContextCommand", "Files", "ReportDir", "SpaceName", "CdpUrl", "LaunchEdge"],
         ["Action"],
     ),
     "rules_skills": (["Action", "Kind", "Name"], ["Action"]),
@@ -82,6 +82,7 @@ EXPECTED: dict[str, tuple[list[str], list[str]]] = {
             "ChatIds",
             "EnableMcp",
             "DelaySec",
+            "SpaceName",
             "CdpUrl",
             "LaunchEdge",
         ],
@@ -96,19 +97,19 @@ EXPECTED: dict[str, tuple[list[str], list[str]]] = {
         ["Action"],
     ),
     "dual_pipeline": (
-        ["Action", "RepoPath", "TaskName", "Goal", "ExecutorMode", "InitialSteps", "VerifyCommand", "MaxRounds", "MinIntervalSec", "ReviewWithNewTab", "Background", "PipelineId", "CommitMessage", "CdpUrl", "LaunchEdge"],
+        ["Action", "RepoPath", "TaskName", "Goal", "ExecutorMode", "InitialSteps", "VerifyCommand", "MaxRounds", "MinIntervalSec", "ReviewWithNewTab", "Background", "PipelineId", "CommitMessage", "SpaceName", "CdpUrl", "LaunchEdge"],
         ["Action"],
     ),
     "goal_loop": (
-        ["Action", "Name", "Goal", "Workdir", "CheckCommand", "SuccessPattern", "TargetChatId", "ContinuePrompt", "CooldownSec", "MaxRounds", "RefreshEveryRounds", "StagnationLimit", "DeleteOldOnRefresh", "NotifyOnDone", "Background", "GoalId", "EnableMcp", "CdpUrl", "LaunchEdge"],
+        ["Action", "Name", "Goal", "Workdir", "CheckCommand", "SuccessPattern", "TargetChatId", "ContinuePrompt", "CooldownSec", "MaxRounds", "RefreshEveryRounds", "StagnationLimit", "DeleteOldOnRefresh", "NotifyOnDone", "Background", "GoalId", "EnableMcp", "SpaceName", "CdpUrl", "LaunchEdge"],
         ["Action"],
     ),
     "task_watcher": (
-        ["Action", "Name", "TargetType", "TargetId", "CallbackMode", "MainChatId", "NextInstruction", "CheckCommand", "Workdir", "WatchPath", "HealthUrl", "Host", "Port", "FailThreshold", "PollIntervalSec", "TimeoutSec", "Background", "WatcherId", "CdpUrl", "LaunchEdge"],
+        ["Action", "Name", "TargetType", "TargetId", "CallbackMode", "MainChatId", "NextInstruction", "CheckCommand", "Workdir", "WatchPath", "HealthUrl", "Host", "Port", "FailThreshold", "PollIntervalSec", "TimeoutSec", "Background", "WatcherId", "SpaceName", "CdpUrl", "LaunchEdge"],
         ["Action"],
     ),
     "swarm_board": (
-        ["Action", "SwarmId", "Goal", "WorkDir", "Members", "Sender", "Message", "MinIntervalSec", "MaxTurns", "MainChatId", "EnableMcp", "Background", "Limit", "CloseExtraTabs", "DeleteChats", "CdpUrl", "LaunchEdge"],
+        ["Action", "SwarmId", "Goal", "WorkDir", "Members", "Sender", "Message", "MinIntervalSec", "MaxTurns", "MainChatId", "EnableMcp", "Background", "Limit", "CloseExtraTabs", "DeleteChats", "SpaceName", "CdpUrl", "LaunchEdge"],
         ["Action"],
     ),
     "workspace_checkpoint": (
@@ -182,3 +183,19 @@ def test_artifact_metadata_collapses_and_stays_optional():
         schema = sanitize(tool["input_schema"])
         assert schema["properties"]["ArtifactMetadata"] == {"type": "object"}, name
         assert "ArtifactMetadata" not in schema["required"], name
+
+
+def test_orchestration_tool_descriptions_document_ego_default_and_cdp_fallback():
+    by_name = {t["name"]: t for t in TOOLS}
+    for name in (
+        "gemini_web_agents",
+        "swarm_board",
+        "dual_pipeline",
+        "goal_loop",
+        "task_watcher",
+        "schedule_task",
+    ):
+        desc = by_name[name]["description"]
+        assert "ego-browser" in desc, name
+        assert "CdpUrl" in desc, name
+        assert "SpaceName" in by_name[name]["input_schema"]["properties"], name
